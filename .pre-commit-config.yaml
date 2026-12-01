@@ -16,7 +16,7 @@ repos:
   # actions...) and correctness. CI runs every hook but ruff, which runs from the
   # lockfile there.
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
-    rev: v1.31.1
+    rev: v1.33.1
     hooks:
       - id: zizmor
         args: [--offline]
