@@ -3,7 +3,7 @@
 import io
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageFont
 from rdkit import Chem
 
 from pubchem_finder import drawing
@@ -424,3 +424,36 @@ def test_similarity_maps_are_bounded(monkeypatch):
     assert aligned == [9]  # the long chain keeps RDKit's own layout
     with pytest.raises(InvalidInput, match="2,700 atoms in one request"):
         drawing.draw_grid(["C" * 900] * 3, highlight="similarity_map", reference="CCO")
+
+
+def test_similarity_map_captions_draw_non_ascii_characters():
+    def caption(text: str) -> bytes:
+        return drawing.draw_grid(
+            ["CCO"], legends=[text], highlight="similarity_map", reference="CCN"
+        )
+
+    # A private-use character has no glyph in any font, so it is drawn as the
+    # missing-glyph box; the micro sign must not be drawn as that box either.
+    assert caption("IC50 5 µM") != caption("IC50 5 M"), (
+        "micro sign is drawn as a missing-glyph box"
+    )
+
+
+def test_caption_font_falls_back_without_truetype_fonts(monkeypatch):
+    real_truetype = ImageFont.truetype
+
+    def no_named_font(font, *args, **kwargs):
+        if isinstance(font, str):
+            raise OSError("no TrueType font installed")
+        return real_truetype(font, *args, **kwargs)
+
+    monkeypatch.setattr(drawing.ImageFont, "truetype", no_named_font)
+    drawing._caption_font.cache_clear()
+    try:
+        png = drawing.draw_grid(
+            ["CCO"], legends=["IC50 5 µM"], highlight="similarity_map", reference="CCN"
+        )
+        assert drawing._caption_font() is not None
+    finally:
+        drawing._caption_font.cache_clear()
+    assert png.startswith(b"\x89PNG")

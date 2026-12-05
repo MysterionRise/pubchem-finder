@@ -15,6 +15,7 @@ Highlight modes:
   (green raises similarity, pink lowers it).
 """
 
+import functools
 import io
 import time
 from collections.abc import Sequence
@@ -302,6 +303,26 @@ def _draw_options() -> Draw.MolDrawOptions:
     return options
 
 
+# Pillow's built-in font has no glyph for characters such as µ and draws a box
+# instead, so captions use the first of these that is installed.
+_CAPTION_FONTS = (
+    "DejaVuSans.ttf",
+    "Arial.ttf",
+    "arial.ttf",
+    "LiberationSans-Regular.ttf",
+)
+
+
+@functools.cache
+def _caption_font() -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for name in _CAPTION_FONTS:
+        try:
+            return ImageFont.truetype(name, 16)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=16)
+
+
 def _similarity_map_png(
     reference: Chem.Mol, probe: Chem.Mol, size: int, legend: str
 ) -> bytes:
@@ -319,7 +340,7 @@ def _similarity_map_png(
     )
     if legend:
         # Pillow draws captions at a fixed size; RDKit would scale them with the molecule.
-        font = ImageFont.load_default(size=16)
+        font = _caption_font()
         ImageDraw.Draw(panel).text(
             (size / 2, size - LEGEND_HEIGHT / 2),
             legend,
