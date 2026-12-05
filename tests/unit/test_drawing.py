@@ -366,6 +366,39 @@ def test_atom_contributions_identical_molecule_is_all_non_negative():
     assert any(w > 0 for w in weights)
 
 
+def test_symmetric_atoms_share_their_weight():
+    # Biphenyl and toluene share ring bits that the symmetric ring CH atoms also set;
+    # each atom must still get its own positive share, not zero.
+    biphenyl = Chem.MolFromSmiles("c1ccc(cc1)-c1ccccc1")
+    toluene = Chem.MolFromSmiles("Cc1ccccc1")
+    weights = drawing.atom_contributions(toluene, biphenyl)
+    zero_or_less = [i for i, w in enumerate(weights) if w <= 0]
+    assert not zero_or_less, f"atoms without a positive weight: {zero_or_less}"
+
+
+def test_symmetric_atoms_share_their_weight_matches_rdkit():
+    # Same weights as RDKit's GetAtomicWeightsForFingerprintGenerator with Tanimoto.
+    from rdkit import DataStructs
+    from rdkit.Chem import rdFingerprintGenerator
+    from rdkit.Chem.Draw import SimilarityMaps
+
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+    toluene = Chem.MolFromSmiles("Cc1ccccc1")
+    for smiles in ("c1ccc(cc1)-c1ccccc1", "c1ccccc1", "Cc1ccccc1"):
+        probe = Chem.MolFromSmiles(smiles)
+        expected = SimilarityMaps.GetAtomicWeightsForFingerprintGenerator(
+            toluene, probe, generator, metric=DataStructs.TanimotoSimilarity
+        )
+        assert drawing.atom_contributions(toluene, probe) == pytest.approx(expected)
+
+
+def test_toluene_against_itself_colours_every_atom():
+    toluene = Chem.MolFromSmiles("Cc1ccccc1")
+    weights = drawing.atom_contributions(toluene, toluene)
+    zero_or_less = [i for i, w in enumerate(weights) if w <= 0]
+    assert not zero_or_less, f"atoms without a positive weight: {zero_or_less}"
+
+
 @pytest.mark.parametrize(
     ("kwargs", "error", "match"),
     [

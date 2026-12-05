@@ -22,7 +22,7 @@ from typing import Literal
 
 from PIL import Image as PILImage
 from PIL import ImageDraw, ImageFont
-from rdkit import Chem, DataStructs
+from rdkit import Chem
 from rdkit.Chem import (
     Draw,
     rdDepictor,
@@ -276,18 +276,32 @@ _MORGAN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
 
 def atom_contributions(reference: Chem.Mol, probe: Chem.Mol) -> list[float]:
     """How much each probe atom adds to its ECFP4 Tanimoto similarity with
-    ``reference``: similarity minus similarity without the bits centred on it."""
-    ref_fp = _MORGAN.GetFingerprint(reference)
-    atoms = list(range(probe.GetNumAtoms()))
-    full = DataStructs.TanimotoSimilarity(ref_fp, _MORGAN.GetFingerprint(probe))
-    return [
-        full
-        - DataStructs.TanimotoSimilarity(
-            ref_fp,
-            _MORGAN.GetFingerprint(probe, fromAtoms=[a for a in atoms if a != i]),
-        )
-        for i in atoms
-    ]
+    ``reference``: similarity minus similarity without the bits whose environment
+    contains the atom (as in RDKit's GetAtomicWeightsForFingerprint).
+
+    Symmetry-equivalent atoms share bits, so removing only the environments centred
+    on the atom would leave those bits set and its weight at exactly 0.
+    """
+    ref_bits = set(_MORGAN.GetFingerprint(reference).GetOnBits())
+    info = rdFingerprintGenerator.AdditionalOutput()
+    info.AllocateAtomsPerBit()
+    probe_bits = set(_MORGAN.GetFingerprint(probe, additionalOutput=info).GetOnBits())
+    atoms_per_bit = info.GetAtomsPerBit()
+
+    def tanimoto(bits: set[int]) -> float:
+        union = len(bits | ref_bits)
+        return len(bits & ref_bits) / union if union else 0.0
+
+    full = tanimoto(probe_bits)
+    weights = []
+    for atom in range(probe.GetNumAtoms()):
+        containing = {
+            bit
+            for bit, environments in atoms_per_bit.items()
+            if any(atom in environment for environment in environments)
+        }
+        weights.append(full - tanimoto(probe_bits - containing))
+    return weights
 
 
 LEGEND_HEIGHT = 28
