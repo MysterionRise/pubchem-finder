@@ -2,6 +2,10 @@
 
 import json
 import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -169,6 +173,83 @@ def test_parallel_build_matches_serial(tmp_path, sample_sdfs):
     report = build_chunks(paths, sources(sample_sdfs[:2]), workers=2)
     assert sorted(s.name for s in report.built) == list(CHUNK_NAMES[:2])
     assert finalize(paths).n_compounds == N_GOOD
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses POSIX process groups")
+def test_workers_exit_when_build_is_killed(tmp_path, sample_sdfs):
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from pubchem_finder.index.builder import SdfSource, build_chunks\n"
+        "from pubchem_finder.index.layout import IndexPaths, chunk_name\n"
+        "files = [Path(p) for p in sys.argv[2:]]\n"
+        "sources = [SdfSource(name=chunk_name(p), local_path=p) for p in files]\n"
+        "build_chunks(IndexPaths(Path(sys.argv[1])), sources, workers=2,\n"
+        "             on_event=lambda msg: print(msg, flush=True))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, str(tmp_path / "home"), *map(str, sample_sdfs)],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,  # the build leads its own process group
+    )
+    try:
+        # Kill once every chunk is submitted, so the workers exist and are running.
+        started = 0
+        for line in proc.stdout:
+            if line.startswith("fingerprinting"):
+                started += 1
+                if started == len(sample_sdfs):
+                    break
+        assert started == len(sample_sdfs)
+    finally:
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait()
+        proc.stdout.close()
+    _assert_group_exits(proc.pid)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses POSIX process groups")
+def test_pattern_workers_exit_when_build_is_killed(tmp_path, sample_sdfs):
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from pubchem_finder.index.builder import build_pattern_chunks\n"
+        "from pubchem_finder.index.layout import IndexPaths\n"
+        "build_pattern_chunks(IndexPaths(Path(sys.argv[1])), sys.argv[2:], workers=2,\n"
+        "                     on_event=lambda msg: print(msg, flush=True))\n"
+    )
+    home = tmp_path / "home"
+    paths = IndexPaths(home)
+    build_chunks(paths, sources(sample_sdfs[:2]), workers=1)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, str(home), *CHUNK_NAMES[:2]],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,  # the build leads its own process group
+    )
+    try:
+        # Kill once one chunk is done: the finished worker then sits idle.
+        seen = any(line.startswith("pattern fingerprints for") for line in proc.stdout)
+        assert seen
+    finally:
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait()
+        proc.stdout.close()
+    _assert_group_exits(proc.pid)
+
+
+def _assert_group_exits(pgid: int) -> None:
+    """Fail unless every process in group ``pgid`` exits within ten seconds."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    os.killpg(pgid, signal.SIGKILL)
+    pytest.fail("worker processes outlived the killed build")
 
 
 def test_search_finds_aspirin_first(built_home):
