@@ -44,6 +44,24 @@ def test_pains_compound_flags_alerts_with_atoms():
     assert "Baell" in pains.reference
 
 
+def test_alert_atoms_index_the_input_with_explicit_hydrogens():
+    plain = "CC(=O)Oc1ccccc1C(=O)O"
+    explicit = "[H]C([H])([H])C(=O)Oc1ccccc1C(=O)O"
+    params = Chem.SmilesParserParams()
+    params.removeHs = False
+    input_mol = Chem.MolFromSmiles(explicit, params)
+    expected = next(a for a in profile(plain).alerts if a.name == "phenol_ester")
+    got = next(a for a in profile(explicit).alerts if a.name == "phenol_ester")
+    symbols = [input_mol.GetAtomWithIdx(i).GetSymbol() for i in got.atoms]
+    assert "H" not in symbols, f"alert atoms {got.atoms} point at hydrogens: {symbols}"
+    # The same phenol_ester atoms, located in the explicit-H input by substructure match.
+    plain_mol = Chem.MolFromSmiles(plain)
+    match = input_mol.GetSubstructMatch(plain_mol)
+    assert sorted(got.atoms) == sorted(match[i] for i in expected.atoms), (
+        f"alert atoms {got.atoms} are not the phenol_ester atoms {sorted(match[i] for i in expected.atoms)}"
+    )
+
+
 def test_rule_violations_and_acyclic_scaffold():
     p = profile("C" * 31 + "C(=O)O")
     assert "LogP > 5" in p.lipinski_violations
