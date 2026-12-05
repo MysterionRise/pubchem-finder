@@ -1039,6 +1039,9 @@ def _check_ids(
                 within=not known,
             )
             if clash is not None:
+                # Unmark the refused chunk as complete, so no later merge takes it.
+                refused = _clash_file(own, settled, clash[1], clash[2])
+                paths.chunk_stats(refused).unlink(missing_ok=True)
                 raise IndexBuildError(_clash_message(paths, own, settled, *clash))
     finally:
         con.close()
@@ -1169,12 +1172,7 @@ def _clash_message(
         text = smiles or "?"
         return text if len(text) <= 60 else text[:57] + "..."
 
-    # The file to change: one of the user's own, and if possible one the index
-    # does not hold yet in this build (new, or indexed again).
-    names = {c.name for c in own}
-    mine = [name for name in (b[2], a[2]) if name in names]
-    name = next((n for n in mine if n not in settled), mine[0])
-
+    name = _clash_file(own, settled, a, b)
     where = (
         f"{short(a[0])} and {short(b[0])}, both in {a[2]}"
         if a[2] == b[2]
@@ -1184,17 +1182,26 @@ def _clash_message(
     # earlier records no file either.
     cids = (
         " Next to PubChem's chunks an ID is read as a PubChem CID."
-        if any(PUBCHEM_CHUNK.fullmatch(n) for n in {a[2], b[2]} - names)
+        if any(PUBCHEM_CHUNK.fullmatch(n) for n in {a[2], b[2]} - {c.name for c in own})
         else ""
     )
     return (
         f"ID {cid} stands for different compounds: {where}. A search returns one "
         f"structure per ID, so one index cannot hold both.{cids} Give the records "
         f"of {name} other IDs (the PUBCHEM_COMPOUND_CID tag, or the title line) and "
-        "build again, or index the files in separate data directories (--home). To "
-        f"leave {name} out of this index, delete {paths.chunk_stats(name)}. Nothing "
-        "was merged."
+        "build again, or index the files in separate data directories (--home). "
+        f"{name} is not kept as a chunk. Nothing was merged."
     )
+
+
+def _clash_file(
+    own: Sequence[ChunkStats], settled: Sequence[str], a: _Row, b: _Row
+) -> str:
+    """The file to change in a clash: one of the user's own, and if possible one
+    the index does not hold yet in this build (new, or indexed again)."""
+    names = {c.name for c in own}
+    mine = [name for name in (b[2], a[2]) if name in names]
+    return next((n for n in mine if n not in settled), mine[0])
 
 
 def _some(names: Sequence[str]) -> str:
