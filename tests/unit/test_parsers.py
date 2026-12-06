@@ -278,6 +278,62 @@ def test_parse_annotations_numbers_and_units():
     assert annotations[0].source == "HSDB"
 
 
+def test_unread_entries_names_external_tables():
+    # Shaped like CID 23665637's "Drug and Medication Information" section,
+    # where PubChem serves its three entries as external tables.
+    payload = {
+        "Record": {
+            "RecordTitle": "Example",
+            "Section": [
+                {
+                    "TOCHeading": "Drug and Medication Information",
+                    "Section": [
+                        {
+                            "TOCHeading": "Clinical Trials",
+                            "Information": [
+                                {
+                                    "Name": "ClinicalTrials.gov",
+                                    "Value": {
+                                        "ExternalTableName": "clinicaltrials",
+                                        "ExternalTableNumRows": 12,
+                                    },
+                                },
+                                {
+                                    "Name": "EU Clinical Trials Register",
+                                    "Value": {
+                                        "ExternalTableName": "eu-ctr",
+                                        "ExternalTableNumRows": 3,
+                                    },
+                                },
+                            ],
+                        },
+                        {
+                            "TOCHeading": "Drug Information",
+                            "Information": [
+                                {
+                                    "Name": "EMA Drug Information",
+                                    "Value": {"ExternalTableName": "ema"},
+                                },
+                                {
+                                    "Name": "Text",
+                                    "Value": {"StringWithMarkup": [{"String": "Kept"}]},
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+    }
+    assert parsers.unread_entries(payload) == [
+        "Drug and Medication Information > Clinical Trials > ClinicalTrials.gov (12 rows)",
+        "Drug and Medication Information > Clinical Trials > EU Clinical Trials Register (3 rows)",
+        "Drug and Medication Information > Drug Information > EMA Drug Information",
+    ]
+    _, annotations = parsers.parse_annotations(payload)
+    assert [a.text for a in annotations] == ["Kept"]
+
+
 def test_parse_headings():
     assert parsers.parse_headings(fx.VIEW_INDEX) == [
         "Names and Identifiers",
