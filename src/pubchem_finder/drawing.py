@@ -18,6 +18,7 @@ Highlight modes:
 import io
 import time
 from collections.abc import Sequence
+from itertools import product
 from typing import Literal
 
 from PIL import Image as PILImage
@@ -206,21 +207,51 @@ def _shared_atoms(reference: Chem.Mol, mol: Chem.Mol) -> list[tuple[int, int]] |
     if not ref_match or not mol_match:
         return []
 
-    def flips(match: Sequence[int]) -> int:
-        return sum(
-            reference.GetAtomWithIdx(r).GetIsAromatic()
-            != mol.GetAtomWithIdx(m).GetIsAromatic()
-            for r, m in zip(ref_match, match, strict=True)
-        )
-
-    if flips(mol_match):
-        # The core can lie on the molecule in more than one way, and since its ring
+    if _flips(reference, ref_match, mol, mol_match):
+        # The core can lie on either molecule in more than one way, and since its ring
         # bonds stand for aromatic and saturated alike, the first way found may put
         # a phenyl on the reference's cyclohexyl and the cyclohexyl on its phenyl:
-        # both would then count as changed. Take the way that changes least.
-        ways = mol.GetSubstructMatches(core, uniquify=False, maxMatches=MAX_CORE_WAYS)
-        mol_match = min(ways, key=flips, default=mol_match)
+        # both would then count as changed. Take the pair of ways that changes least;
+        # the reference's way matters as much as the molecule's.
+        ref_ways = _distinct_ways(reference, core)
+        mol_ways = _distinct_ways(mol, core)
+        best_ref, best_mol = min(
+            product(ref_ways.items(), mol_ways.items()),
+            key=lambda pair: (pair[0][0] ^ pair[1][0]).bit_count(),
+        )
+        ref_match, mol_match = best_ref[1], best_mol[1]
     return list(zip(ref_match, mol_match, strict=True))
+
+
+def _flips(
+    reference: Chem.Mol,
+    ref_match: Sequence[int],
+    mol: Chem.Mol,
+    mol_match: Sequence[int],
+) -> int:
+    """How many core atoms are aromatic in one molecule and saturated in the other."""
+    return (
+        _aromatic_pattern(reference, ref_match) ^ _aromatic_pattern(mol, mol_match)
+    ).bit_count()
+
+
+def _aromatic_pattern(mol: Chem.Mol, match: Sequence[int]) -> int:
+    """One bit per core atom, set where the matched atom is aromatic."""
+    return sum(
+        1 << i
+        for i, atom in enumerate(match)
+        if mol.GetAtomWithIdx(atom).GetIsAromatic()
+    )
+
+
+def _distinct_ways(mol: Chem.Mol, core: Chem.Mol) -> dict[int, tuple[int, ...]]:
+    """One way of laying the core on ``mol`` for each aromatic pattern it can take."""
+    ways: dict[int, tuple[int, ...]] = {}
+    for match in mol.GetSubstructMatches(
+        core, uniquify=False, maxMatches=MAX_CORE_WAYS
+    ):
+        ways.setdefault(_aromatic_pattern(mol, match), match)
+    return ways
 
 
 def _same_graph(reference: Chem.Mol, mol: Chem.Mol) -> list[tuple[int, int]] | None:
