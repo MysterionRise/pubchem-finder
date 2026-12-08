@@ -587,7 +587,9 @@ def pubchem_synonyms(
     if not 1 <= limit <= 500:
         raise BadQuery("limit must be between 1 and 500")
     try:
-        payload = get_client(home).compound_json(cid, "synonyms")
+        payload = get_client(home).compound_json(
+            cid, "synonyms", check=parsers.parse_synonyms
+        )
         names = parsers.parse_synonyms(payload)
     except CompoundNotFound:
         _require_compound(cid, home)
@@ -621,7 +623,11 @@ def _xrefs(
     cid: int, types: tuple[str, ...], home: Path | str | None = None
 ) -> dict[str, list[str]]:
     try:
-        payload = get_client(home).compound_json(cid, "xrefs/" + ",".join(types))
+        payload = get_client(home).compound_json(
+            cid,
+            "xrefs/" + ",".join(types),
+            check=lambda p: parsers.parse_xrefs(p, types),
+        )
         return parsers.parse_xrefs(payload, types)
     except CompoundNotFound:  # PubChem's answer when a compound has none of these
         return {t: [] for t in types}
@@ -680,8 +686,10 @@ def _patents_note(exc: PubChemError) -> str:
 
 def pubchem_description(cid: int, home: Path | str | None = None) -> Description:
     """Short curated descriptions of a compound, with their sources."""
-    payload = get_client(home).compound_json(cid, "description")
     try:
+        payload = get_client(home).compound_json(
+            cid, "description", check=parsers.parse_descriptions
+        )
         title, texts = parsers.parse_descriptions(payload)
     except parsers.PayloadError as exc:
         raise PubChemError(f"Unexpected description response: {exc}") from exc
@@ -691,7 +699,9 @@ def pubchem_description(cid: int, home: Path | str | None = None) -> Description
 def pubchem_bioactivity(cid: int, home: Path | str | None = None) -> BioactivitySummary:
     """Summary of PubChem BioAssay results for a CID."""
     try:
-        payload = get_client(home).compound_json(cid, "assaysummary")
+        payload = get_client(home).compound_json(
+            cid, "assaysummary", check=lambda p: parsers.summarize_assays(p, cid)
+        )
     except CompoundNotFound:
         _require_compound(cid, home)  # untested, or not a compound at all?
         return BioactivitySummary(
@@ -702,6 +712,8 @@ def pubchem_bioactivity(cid: int, home: Path | str | None = None) -> Bioactivity
             top_targets=[],
             most_potent=[],
         )
+    except parsers.PayloadError as exc:
+        raise PubChemError(f"Unexpected assay summary response: {exc}") from exc
     try:
         return parsers.summarize_assays(payload, cid)
     except parsers.PayloadError as exc:
@@ -719,10 +731,12 @@ def pubchem_annotations(
         raise BadQuery("max_chars must be between 500 and 30000")
     client = get_client(home)
     try:
-        payload = client.view_data(cid, heading)
+        payload = client.view_data(cid, heading, check=parsers.parse_annotations)
     except (CompoundNotFound, BadQuery) as exc:
         try:
-            available = parsers.parse_headings(client.view_index(cid))
+            available = parsers.parse_headings(
+                client.view_index(cid, check=parsers.parse_headings)
+            )
         except (CompoundNotFound, parsers.PayloadError):
             raise CompoundNotFound(f"No PubChem compound page for CID {cid}") from exc
         shown = ", ".join(available[:40])
@@ -730,6 +744,8 @@ def pubchem_annotations(
             f"CID {cid} has no '{heading}' section. Sections on its page include: {shown}",
             available,
         ) from exc
+    except parsers.PayloadError as exc:
+        raise PubChemError(f"Unexpected PUG View response: {exc}") from exc
     try:
         title, annotations = parsers.parse_annotations(payload)
     except parsers.PayloadError as exc:
