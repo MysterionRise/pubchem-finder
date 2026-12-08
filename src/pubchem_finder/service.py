@@ -129,10 +129,23 @@ def parse_smiles(smiles: str) -> Chem.Mol:
     return check_atoms(mol)
 
 
+def _smiles_query(mol: Chem.Mol) -> Chem.Mol:
+    """Read a SMILES query as a query molecule, as SMARTS mode does: an open valence
+    (such as the ``+`` in ``[N+](=O)[O-]``) is not a radical to match, and ``*``
+    matches any atom. Without this, such a query matches nothing."""
+    for atom in mol.GetAtoms():
+        if atom.GetNumRadicalElectrons():
+            atom.SetNumRadicalElectrons(0)
+            atom.SetNoImplicit(True)
+    params = Chem.AdjustQueryParameters.NoAdjustments()
+    params.makeDummiesQueries = True  # type: ignore[assignment]
+    return Chem.AdjustQueryProperties(mol, params)
+
+
 def parse_query(query: str, query_type: QueryType = "smiles") -> Chem.Mol:
     """Parse a substructure query given as SMILES or SMARTS."""
     if query_type == "smiles":
-        return parse_smiles(query)
+        return _smiles_query(parse_smiles(query))
     if query_type != "smarts":
         raise PubChemFinderError(f"Unknown query_type {query_type!r}")
     check_length(query.strip(), "SMARTS")
