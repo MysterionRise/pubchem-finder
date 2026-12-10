@@ -382,6 +382,10 @@ def test_symmetric_atoms_share_their_weight_matches_rdkit():
     from rdkit.Chem import rdFingerprintGenerator
     from rdkit.Chem.Draw import SimilarityMaps
 
+    # Added after RDKit 2024.9, the oldest version pyproject.toml allows (the lowest job).
+    if not hasattr(SimilarityMaps, "GetAtomicWeightsForFingerprintGenerator"):
+        pytest.skip("RDKit lacks GetAtomicWeightsForFingerprintGenerator")
+
     generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
     toluene = Chem.MolFromSmiles("Cc1ccccc1")
     for smiles in ("c1ccc(cc1)-c1ccccc1", "c1ccccc1", "Cc1ccccc1"):

@@ -284,24 +284,30 @@ def atom_contributions(reference: Chem.Mol, probe: Chem.Mol) -> list[float]:
     """
     ref_bits = set(_MORGAN.GetFingerprint(reference).GetOnBits())
     info = rdFingerprintGenerator.AdditionalOutput()
-    info.AllocateAtomsPerBit()
+    info.AllocateBitInfoMap()
     probe_bits = set(_MORGAN.GetFingerprint(probe, additionalOutput=info).GetOnBits())
-    atoms_per_bit = info.GetAtomsPerBit()
+
+    # Every atom of every environment behind a bit (AtomToBits and AtomsPerBit are
+    # not both available across the supported RDKit versions, so use BitInfoMap).
+    bits_of_atom: list[set[int]] = [set() for _ in range(probe.GetNumAtoms())]
+    for bit, occurrences in info.GetBitInfoMap().items():
+        for center, radius in occurrences:
+            atoms = {center}
+            for bond in Chem.FindAtomEnvironmentOfRadiusN(probe, radius, center):
+                b = probe.GetBondWithIdx(bond)
+                atoms.update((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))
+            for atom in atoms:
+                bits_of_atom[atom].add(bit)
 
     def tanimoto(bits: set[int]) -> float:
         union = len(bits | ref_bits)
         return len(bits & ref_bits) / union if union else 0.0
 
     full = tanimoto(probe_bits)
-    weights = []
-    for atom in range(probe.GetNumAtoms()):
-        containing = {
-            bit
-            for bit, environments in atoms_per_bit.items()
-            if any(atom in environment for environment in environments)
-        }
-        weights.append(full - tanimoto(probe_bits - containing))
-    return weights
+    return [
+        full - tanimoto(probe_bits - bits_of_atom[atom])
+        for atom in range(probe.GetNumAtoms())
+    ]
 
 
 LEGEND_HEIGHT = 28
