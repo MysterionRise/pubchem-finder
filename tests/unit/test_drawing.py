@@ -463,7 +463,9 @@ def test_long_captions_render_readable_rows_without_clipping(mode, legend):
     ).convert("RGB")
     assert img.size == (300, 300)
     caption = img.crop((0, 232, 300, 300))
-    bands = _dark_row_bands(caption)
+    # A band of one or two rows is an underscore or descender of the line above,
+    # which some TrueType fonts draw apart from the rest of the line.
+    bands = [band for band in _dark_row_bands(caption) if len(band) > 2]
     assert len(bands) == 3
     assert all(len(band) >= 10 for band in bands)
     # A clipped single line reaches a panel edge; wrapped captions leave padding.
@@ -478,7 +480,7 @@ def test_long_captions_render_readable_rows_without_clipping(mode, legend):
 )
 def test_legend_layout_is_bounded_in_pixels(size, legend):
     lines = drawing._legend_lines(legend, size)
-    font = ImageFont.load_default(size=16)
+    font = drawing._caption_font()
     assert 1 <= len(lines) <= 3
     assert all(font.getlength(line) <= size - 16 for line in lines)
     if len(legend) > 100 or "fourth" in legend:
