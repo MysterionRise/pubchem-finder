@@ -409,3 +409,15 @@ def test_failed_pattern_merge_does_not_claim_the_index_is_unchanged(
     assert "unchanged" not in str(failure.value)
     assert "run the build again" in str(failure.value)
     assert service.similarity_search("CCO", threshold=0.1, home=paths.home).hits
+
+
+def test_smiles_query_with_open_valence_matches_nitro_groups():
+    # [N+](=O)[O-] has an unfilled valence on N+. Read as SMILES it must match the
+    # nitro compounds (as SMARTS mode does), not nothing.
+    nitro = ["O=[N+]([O-])c1ccccc1", "O=[N+]([O-])c1ccco1"]
+    others = ["CC(=O)Oc1ccccc1C(=O)O", "CCO"]
+    q = service.parse_query("[N+](=O)[O-]", "smiles")
+    hits = [
+        smi for smi in nitro + others if Chem.MolFromSmiles(smi).HasSubstructMatch(q)
+    ]
+    assert hits == nitro

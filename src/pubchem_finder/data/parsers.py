@@ -353,6 +353,9 @@ def parse_annotations(payload: dict[str, Any]) -> tuple[str | None, list[Annotat
                         source=ref.get("SourceName"),
                         url=ref.get("URL"),
                         license=ref.get("LicenseURL") or ref.get("LicenseNote"),
+                        references=[
+                            str(r) for r in info.get("Reference", []) if str(r).strip()
+                        ],
                     )
                 )
             walk(section.get("Section", []), here)
@@ -360,6 +363,36 @@ def parse_annotations(payload: dict[str, Any]) -> tuple[str | None, list[Annotat
     walk(record.get("Section", []), [])
     title = record.get("RecordTitle")
     return (str(title) if title else None), out
+
+
+def unread_entries(payload: dict[str, Any]) -> list[str]:
+    """Labels of entries parse_annotations skips because they hold no readable text.
+
+    Covers external tables and images, so a section that is only tables is not
+    mistaken for an empty one. Labels carry the section path and PubChem's row
+    count for tables when it gives one.
+    """
+    try:
+        record = payload["Record"]
+    except (KeyError, TypeError) as exc:
+        raise PayloadError(f"missing Record: {exc}") from exc
+    out: list[str] = []
+
+    def walk(sections: Iterable[dict[str, Any]], path: list[str]) -> None:
+        for section in sections:
+            here = [*path, str(section.get("TOCHeading", "")).strip()]
+            for info in section.get("Information", []):
+                value = info.get("Value", {})
+                if _value_text(value):
+                    continue
+                name = info.get("Name") or value.get("ExternalTableName") or "unnamed"
+                label = " > ".join(p for p in [*here, str(name)] if p)
+                rows = value.get("ExternalTableNumRows")
+                out.append(f"{label} ({rows} rows)" if rows else label)
+            walk(section.get("Section", []), here)
+
+    walk(record.get("Section", []), [])
+    return out
 
 
 def parse_headings(payload: dict[str, Any]) -> list[str]:

@@ -15,14 +15,16 @@ Highlight modes:
   (green raises similarity, pink lowers it).
 """
 
+import functools
 import io
 import time
 from collections.abc import Sequence
+from itertools import product
 from typing import Literal
 
 from PIL import Image as PILImage
 from PIL import ImageDraw, ImageFont
-from rdkit import Chem, DataStructs
+from rdkit import Chem
 from rdkit.Chem import (
     Draw,
     rdDepictor,
@@ -206,21 +208,51 @@ def _shared_atoms(reference: Chem.Mol, mol: Chem.Mol) -> list[tuple[int, int]] |
     if not ref_match or not mol_match:
         return []
 
-    def flips(match: Sequence[int]) -> int:
-        return sum(
-            reference.GetAtomWithIdx(r).GetIsAromatic()
-            != mol.GetAtomWithIdx(m).GetIsAromatic()
-            for r, m in zip(ref_match, match, strict=True)
-        )
-
-    if flips(mol_match):
-        # The core can lie on the molecule in more than one way, and since its ring
+    if _flips(reference, ref_match, mol, mol_match):
+        # The core can lie on either molecule in more than one way, and since its ring
         # bonds stand for aromatic and saturated alike, the first way found may put
         # a phenyl on the reference's cyclohexyl and the cyclohexyl on its phenyl:
-        # both would then count as changed. Take the way that changes least.
-        ways = mol.GetSubstructMatches(core, uniquify=False, maxMatches=MAX_CORE_WAYS)
-        mol_match = min(ways, key=flips, default=mol_match)
+        # both would then count as changed. Take the pair of ways that changes least;
+        # the reference's way matters as much as the molecule's.
+        ref_ways = _distinct_ways(reference, core)
+        mol_ways = _distinct_ways(mol, core)
+        best_ref, best_mol = min(
+            product(ref_ways.items(), mol_ways.items()),
+            key=lambda pair: (pair[0][0] ^ pair[1][0]).bit_count(),
+        )
+        ref_match, mol_match = best_ref[1], best_mol[1]
     return list(zip(ref_match, mol_match, strict=True))
+
+
+def _flips(
+    reference: Chem.Mol,
+    ref_match: Sequence[int],
+    mol: Chem.Mol,
+    mol_match: Sequence[int],
+) -> int:
+    """How many core atoms are aromatic in one molecule and saturated in the other."""
+    return (
+        _aromatic_pattern(reference, ref_match) ^ _aromatic_pattern(mol, mol_match)
+    ).bit_count()
+
+
+def _aromatic_pattern(mol: Chem.Mol, match: Sequence[int]) -> int:
+    """One bit per core atom, set where the matched atom is aromatic."""
+    return sum(
+        1 << i
+        for i, atom in enumerate(match)
+        if mol.GetAtomWithIdx(atom).GetIsAromatic()
+    )
+
+
+def _distinct_ways(mol: Chem.Mol, core: Chem.Mol) -> dict[int, tuple[int, ...]]:
+    """One way of laying the core on ``mol`` for each aromatic pattern it can take."""
+    ways: dict[int, tuple[int, ...]] = {}
+    for match in mol.GetSubstructMatches(
+        core, uniquify=False, maxMatches=MAX_CORE_WAYS
+    ):
+        ways.setdefault(_aromatic_pattern(mol, match), match)
+    return ways
 
 
 def _same_graph(reference: Chem.Mol, mol: Chem.Mol) -> list[tuple[int, int]] | None:
@@ -276,21 +308,45 @@ _MORGAN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
 
 def atom_contributions(reference: Chem.Mol, probe: Chem.Mol) -> list[float]:
     """How much each probe atom adds to its ECFP4 Tanimoto similarity with
-    ``reference``: similarity minus similarity without the bits centred on it."""
-    ref_fp = _MORGAN.GetFingerprint(reference)
-    atoms = list(range(probe.GetNumAtoms()))
-    full = DataStructs.TanimotoSimilarity(ref_fp, _MORGAN.GetFingerprint(probe))
+    ``reference``: similarity minus similarity without the bits whose environment
+    contains the atom (as in RDKit's GetAtomicWeightsForFingerprint).
+
+    Symmetry-equivalent atoms share bits, so removing only the environments centred
+    on the atom would leave those bits set and its weight at exactly 0.
+    """
+    ref_bits = set(_MORGAN.GetFingerprint(reference).GetOnBits())
+    info = rdFingerprintGenerator.AdditionalOutput()
+    info.AllocateBitInfoMap()
+    probe_bits = set(_MORGAN.GetFingerprint(probe, additionalOutput=info).GetOnBits())
+
+    # Every atom of every environment behind a bit (AtomToBits and AtomsPerBit are
+    # not both available across the supported RDKit versions, so use BitInfoMap).
+    bits_of_atom: list[set[int]] = [set() for _ in range(probe.GetNumAtoms())]
+    for bit, occurrences in info.GetBitInfoMap().items():
+        for center, radius in occurrences:
+            atoms = {center}
+            for bond in Chem.FindAtomEnvironmentOfRadiusN(probe, radius, center):
+                b = probe.GetBondWithIdx(bond)
+                atoms.update((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))
+            for atom in atoms:
+                bits_of_atom[atom].add(bit)
+
+    def tanimoto(bits: set[int]) -> float:
+        union = len(bits | ref_bits)
+        return len(bits & ref_bits) / union if union else 0.0
+
+    full = tanimoto(probe_bits)
     return [
-        full
-        - DataStructs.TanimotoSimilarity(
-            ref_fp,
-            _MORGAN.GetFingerprint(probe, fromAtoms=[a for a in atoms if a != i]),
-        )
-        for i in atoms
+        full - tanimoto(probe_bits - bits_of_atom[atom])
+        for atom in range(probe.GetNumAtoms())
     ]
 
 
 LEGEND_HEIGHT = 28
+LEGEND_FONT_SIZE = 16
+LEGEND_LINE_HEIGHT = 20
+MAX_LEGEND_LINES = 3
+LEGEND_PADDING = 8
 # RDKit shrinks atom labels along with the molecule, down to 6 px by default,
 # which makes drug-sized molecules unreadable in a 300 px panel.
 MIN_FONT_SIZE = 13
@@ -302,10 +358,82 @@ def _draw_options() -> Draw.MolDrawOptions:
     return options
 
 
+# Pillow's built-in font has no glyph for characters such as µ and draws a box
+# instead, so captions use the first of these that is installed.
+_CAPTION_FONTS = (
+    "DejaVuSans.ttf",
+    "Arial.ttf",
+    "arial.ttf",
+    "LiberationSans-Regular.ttf",
+)
+
+
+@functools.cache
+def _caption_font() -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for name in _CAPTION_FONTS:
+        try:
+            return ImageFont.truetype(name, LEGEND_FONT_SIZE)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=LEGEND_FONT_SIZE)
+
+
+def _legend_lines(legend: str, size: int) -> list[str]:
+    """Wrap to the caption's pixel width, keeping a fixed font and at most three lines."""
+    font = _caption_font()
+    width = size - 2 * LEGEND_PADDING
+    paragraphs = [" ".join(p.split()) for p in legend.splitlines() if p.strip()]
+    lines: list[str] = []
+    for index, text in enumerate(paragraphs):
+        while text:
+            low, high = 0, len(text)
+            while low < high:
+                mid = (low + high + 1) // 2
+                if font.getlength(text[:mid]) <= width:
+                    low = mid
+                else:
+                    high = mid - 1
+            end = low
+            if end < len(text) and (space := text.rfind(" ", 0, end + 1)) > 0:
+                end = space
+            lines.append(text[:end].rstrip())
+            text = text[end:].lstrip()
+            if len(lines) == MAX_LEGEND_LINES:
+                if text or index < len(paragraphs) - 1:
+                    while font.getlength(lines[-1] + "…") > width:
+                        lines[-1] = lines[-1][:-1].rstrip()
+                    lines[-1] += "…"
+                return lines
+    return lines
+
+
+def _legend_height(lines: Sequence[str]) -> int:
+    return LEGEND_HEIGHT + (len(lines) - 1) * LEGEND_LINE_HEIGHT if lines else 0
+
+
+def _draw_legend(
+    panel: PILImage.Image, lines: Sequence[str], size: int, x: int, y: int
+) -> None:
+    font = _caption_font()
+    draw = ImageDraw.Draw(panel)
+    for i, line in enumerate(lines):
+        draw.text(
+            (x + size / 2, y + 6 + i * LEGEND_LINE_HEIGHT),
+            line,
+            fill="black",
+            font=font,
+            anchor="mt",
+        )
+
+
 def _similarity_map_png(
-    reference: Chem.Mol, probe: Chem.Mol, size: int, legend: str
+    reference: Chem.Mol,
+    probe: Chem.Mol,
+    size: int,
+    lines: Sequence[str],
+    caption_height: int,
 ) -> bytes:
-    map_height = size - LEGEND_HEIGHT if legend else size
+    map_height = size - caption_height
     drawer = rdMolDraw2D.MolDraw2DCairo(size, map_height)
     drawer.drawOptions().minFontSize = MIN_FONT_SIZE  # type: ignore[assignment]
     weights = atom_contributions(reference, probe)
@@ -317,16 +445,7 @@ def _similarity_map_png(
     panel.paste(
         PILImage.open(io.BytesIO(drawer.GetDrawingText())).convert("RGB"), (0, 0)
     )
-    if legend:
-        # Pillow draws captions at a fixed size; RDKit would scale them with the molecule.
-        font = ImageFont.load_default(size=16)
-        ImageDraw.Draw(panel).text(
-            (size / 2, size - LEGEND_HEIGHT / 2),
-            legend,
-            fill="black",
-            font=font,
-            anchor="mm",
-        )
+    _draw_legend(panel, lines, size, 0, map_height)
     out = io.BytesIO()
     panel.save(out, format="PNG")
     return out.getvalue()
@@ -358,7 +477,8 @@ def draw_grid(
 
     Args:
         smiles: Molecules to draw.
-        legends: One caption per molecule (defaults to none).
+        legends: One caption per molecule (defaults to none). Captions wrap to
+            three lines at a fixed font size; longer text ends in an ellipsis.
         highlight: ``none``, ``smarts`` (needs ``smarts``), ``diff`` or
             ``similarity_map`` (both need ``reference``).
         smarts: Pattern to highlight in ``smarts`` mode.
@@ -396,9 +516,11 @@ def draw_grid(
             )
         # Only to align depictions to the shared core.
         diff_highlights([m for m in mols if m.GetNumAtoms() <= ALIGN_MAX_ATOMS], ref)
+        captions = [_legend_lines(label, size) for label in labels]
+        caption_height = max(map(_legend_height, captions))
         panels = [
-            _similarity_map_png(ref, mol, size, label)
-            for mol, label in zip(mols, labels, strict=True)
+            _similarity_map_png(ref, mol, size, lines, caption_height)
+            for mol, lines in zip(mols, captions, strict=True)
         ]
         return _tile(panels, per_row, size)
 
@@ -410,18 +532,37 @@ def draw_grid(
         atom_lists, bond_lists, not_computed = diff_highlights(mols, ref)
         for position in not_computed:
             label = labels[position]
-            labels[position] = f"{label} ({NOT_COMPUTED})" if label else NOT_COMPUTED
+            # Keep the scientific warning visible even when the user's caption is cut.
+            labels[position] = f"{NOT_COMPUTED}\n{label}" if label else NOT_COMPUTED
     elif highlight != "none":
         raise InvalidInput(f"Unknown highlight mode {highlight!r}")
 
+    captions = [_legend_lines(label, size) for label in labels]
+    caption_height = max(map(_legend_height, captions))
+    molecule_height = size - caption_height
+    cols = min(per_row, len(mols))
     png = Draw.MolsToGridImage(  # type: ignore[no-untyped-call]
         mols,
-        molsPerRow=min(per_row, len(mols)),
-        subImgSize=(size, size),
-        legends=labels,
+        molsPerRow=cols,
+        subImgSize=(size, molecule_height),
+        legends=[""] * len(mols),
         highlightAtomLists=atom_lists,
         highlightBondLists=bond_lists,
         returnPNG=True,
         drawOptions=_draw_options(),
     )
-    return bytes(png)
+    if not caption_height:
+        return bytes(png)
+    molecules = PILImage.open(io.BytesIO(png)).convert("RGB")
+    rows = (len(mols) + cols - 1) // cols
+    canvas = PILImage.new("RGB", (cols * size, rows * size), "white")
+    for i, lines in enumerate(captions):
+        x, row = (i % cols) * size, i // cols
+        molecule = molecules.crop(
+            (x, row * molecule_height, x + size, (row + 1) * molecule_height)
+        )
+        canvas.paste(molecule, (x, row * size))
+        _draw_legend(canvas, lines, size, x, row * size + molecule_height)
+    out = io.BytesIO()
+    canvas.save(out, format="PNG", optimize=True)
+    return out.getvalue()

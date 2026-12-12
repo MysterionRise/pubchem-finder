@@ -129,10 +129,23 @@ def parse_smiles(smiles: str) -> Chem.Mol:
     return check_atoms(mol)
 
 
+def _smiles_query(mol: Chem.Mol) -> Chem.Mol:
+    """Read a SMILES query as a query molecule, as SMARTS mode does: an open valence
+    (such as the ``+`` in ``[N+](=O)[O-]``) is not a radical to match, and ``*``
+    matches any atom. Without this, such a query matches nothing."""
+    for atom in mol.GetAtoms():
+        if atom.GetNumRadicalElectrons():
+            atom.SetNumRadicalElectrons(0)
+            atom.SetNoImplicit(True)
+    params = Chem.AdjustQueryParameters.NoAdjustments()
+    params.makeDummiesQueries = True  # type: ignore[assignment]
+    return Chem.AdjustQueryProperties(mol, params)
+
+
 def parse_query(query: str, query_type: QueryType = "smiles") -> Chem.Mol:
     """Parse a substructure query given as SMILES or SMARTS."""
     if query_type == "smiles":
-        return parse_smiles(query)
+        return _smiles_query(parse_smiles(query))
     if query_type != "smarts":
         raise PubChemFinderError(f"Unknown query_type {query_type!r}")
     check_length(query.strip(), "SMARTS")
@@ -482,6 +495,33 @@ SUBSTRUCTURE_NOTE = (
     "Every hit contains the query as a substructure. PubChem returns at most max_records "
     "hits; they are sorted by ecfp4_similarity to the query, so close analogues come first."
 )
+SUBSTRUCTURE_LABELS_NOTE = (
+    "Every hit contains the query as a substructure, with the stereo and isotope labels "
+    "in the query matched as drawn. PubChem returns at most max_records "
+    "hits; they are sorted by ecfp4_similarity to the query, so close analogues come first."
+)
+
+
+def _label_options(mol: Chem.Mol) -> dict[str, str]:
+    """PubChem substructure options for the stereo and isotope labels ``mol`` carries.
+
+    PubChem ignores both unless asked, so only the labels present are sent.
+    """
+    options: dict[str, str] = {}
+    chiral = any(
+        atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
+        for atom in mol.GetAtoms()
+    )
+    double_bond = any(
+        bond.GetStereo() != Chem.BondStereo.STEREONONE for bond in mol.GetBonds()
+    )
+    if chiral or double_bond:
+        options["Stereo"] = "exact"
+    if any(atom.GetIsotope() for atom in mol.GetAtoms()):
+        options["MatchIsotopes"] = "true"
+    return options
+
+
 IDENTITY_NOTE = (
     "Compounds PubChem considers identical to the query under identity_type={identity_type}. "
     "Isotope-labelled hits can score below 1 in the ECFP4 column: the fingerprint tells "
@@ -546,14 +586,17 @@ def pubchem_substructure_search(
 ) -> RemoteSearchResults:
     """Compounds across all of PubChem that contain ``smiles``."""
     mol = parse_smiles(smiles)
-    records = get_client(home).substructure_search(smiles, max_records=max_records)
+    options = _label_options(mol)
+    records = get_client(home).substructure_search(
+        smiles, max_records=max_records, **options
+    )
     return RemoteSearchResults(
         query_smiles=smiles,
         search="substructure",
         max_records=max_records,
         truncated=len(records) >= max_records,
         hits=_rank(mol, records),
-        note=SUBSTRUCTURE_NOTE,
+        note=SUBSTRUCTURE_LABELS_NOTE if options else SUBSTRUCTURE_NOTE,
     )
 
 
@@ -587,7 +630,9 @@ def pubchem_synonyms(
     if not 1 <= limit <= 500:
         raise BadQuery("limit must be between 1 and 500")
     try:
-        payload = get_client(home).compound_json(cid, "synonyms")
+        payload = get_client(home).compound_json(
+            cid, "synonyms", check=parsers.parse_synonyms
+        )
         names = parsers.parse_synonyms(payload)
     except CompoundNotFound:
         _require_compound(cid, home)
@@ -621,7 +666,11 @@ def _xrefs(
     cid: int, types: tuple[str, ...], home: Path | str | None = None
 ) -> dict[str, list[str]]:
     try:
-        payload = get_client(home).compound_json(cid, "xrefs/" + ",".join(types))
+        payload = get_client(home).compound_json(
+            cid,
+            "xrefs/" + ",".join(types),
+            check=lambda p: parsers.parse_xrefs(p, types),
+        )
         return parsers.parse_xrefs(payload, types)
     except CompoundNotFound:  # PubChem's answer when a compound has none of these
         return {t: [] for t in types}
@@ -680,8 +729,10 @@ def _patents_note(exc: PubChemError) -> str:
 
 def pubchem_description(cid: int, home: Path | str | None = None) -> Description:
     """Short curated descriptions of a compound, with their sources."""
-    payload = get_client(home).compound_json(cid, "description")
     try:
+        payload = get_client(home).compound_json(
+            cid, "description", check=parsers.parse_descriptions
+        )
         title, texts = parsers.parse_descriptions(payload)
     except parsers.PayloadError as exc:
         raise PubChemError(f"Unexpected description response: {exc}") from exc
@@ -691,7 +742,9 @@ def pubchem_description(cid: int, home: Path | str | None = None) -> Description
 def pubchem_bioactivity(cid: int, home: Path | str | None = None) -> BioactivitySummary:
     """Summary of PubChem BioAssay results for a CID."""
     try:
-        payload = get_client(home).compound_json(cid, "assaysummary")
+        payload = get_client(home).compound_json(
+            cid, "assaysummary", check=lambda p: parsers.summarize_assays(p, cid)
+        )
     except CompoundNotFound:
         _require_compound(cid, home)  # untested, or not a compound at all?
         return BioactivitySummary(
@@ -702,6 +755,8 @@ def pubchem_bioactivity(cid: int, home: Path | str | None = None) -> Bioactivity
             top_targets=[],
             most_potent=[],
         )
+    except parsers.PayloadError as exc:
+        raise PubChemError(f"Unexpected assay summary response: {exc}") from exc
     try:
         return parsers.summarize_assays(payload, cid)
     except parsers.PayloadError as exc:
@@ -719,10 +774,12 @@ def pubchem_annotations(
         raise BadQuery("max_chars must be between 500 and 30000")
     client = get_client(home)
     try:
-        payload = client.view_data(cid, heading)
+        payload = client.view_data(cid, heading, check=parsers.parse_annotations)
     except (CompoundNotFound, BadQuery) as exc:
         try:
-            available = parsers.parse_headings(client.view_index(cid))
+            available = parsers.parse_headings(
+                client.view_index(cid, check=parsers.parse_headings)
+            )
         except (CompoundNotFound, parsers.PayloadError):
             raise CompoundNotFound(f"No PubChem compound page for CID {cid}") from exc
         shown = ", ".join(available[:40])
@@ -730,8 +787,11 @@ def pubchem_annotations(
             f"CID {cid} has no '{heading}' section. Sections on its page include: {shown}",
             available,
         ) from exc
+    except parsers.PayloadError as exc:
+        raise PubChemError(f"Unexpected PUG View response: {exc}") from exc
     try:
         title, annotations = parsers.parse_annotations(payload)
+        unread = parsers.unread_entries(payload)
     except parsers.PayloadError as exc:
         raise PubChemError(f"Unexpected PUG View response: {exc}") from exc
     kept, truncated = parsers.trim_annotations(annotations, max_chars)
@@ -744,6 +804,7 @@ def pubchem_annotations(
         n_total=len(annotations),
         truncated=truncated,
         sources=sources,
+        unread=unread,
     )
 
 

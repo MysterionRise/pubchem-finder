@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Literal, get_args
 from urllib.parse import quote
@@ -96,7 +96,12 @@ AnnotationHeading = Literal[
 ANNOTATION_HEADINGS: tuple[str, ...] = get_args(AnnotationHeading)
 
 RETRY_STATUSES = frozenset({429, 502, 503, 504})
+RETRY_ERRORS = (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)
 MAX_SEARCH_RECORDS = 200
+
+# Parses a response body and raises if the caller cannot use it. Only bodies that
+# pass are cached, so a 200 that PubChem did not mean as an answer is never replayed.
+Check = Callable[[dict[str, Any]], object]
 
 
 class PubChemError(PubChemFinderError):
@@ -146,8 +151,8 @@ class PubChemClient:
         timeout: Per-request timeout in seconds.
         client: Optional preconfigured ``httpx.Client`` (tests, custom proxies).
         min_interval: Minimum seconds between requests (PubChem allows 5/s).
-        max_retries: Attempts on 429, 502, 503 or a gateway 504 before raising
-            ``PubChemUnavailable`` (``PubChemTimeout`` for the 504).
+        max_retries: Maximum attempts on transient connection, read or server-protocol
+            failures, or on 429, 502, 503 or a gateway 504.
         cache: Optional on-disk cache for successful responses.
         view_url: PUG View root.
     """
@@ -218,10 +223,12 @@ class PubChemClient:
         if by == "smiles":
             # SMILES can contain '/' and '#', which do not survive in a URL path.
             url = f"{self.base_url}/compound/smiles/property/{props}/JSON"
-            payload = self.request("POST", url, data={"smiles": query})
+            payload = self.request(
+                "POST", url, data={"smiles": query}, check=_check_properties
+            )
         else:
             url = f"{self.base_url}/compound/{by}/{quote(query, safe='')}/property/{props}/JSON"
-            payload = self.request("GET", url)
+            payload = self.request("GET", url, check=_check_properties)
 
         rows = _property_rows(payload)
         if not rows:
@@ -258,7 +265,13 @@ class PubChemClient:
         if kind != "fastidentity" and max_records is not None:
             query["MaxRecords"] = max_records
         try:
-            payload = self.request("POST", url, params=query, data={"smiles": smiles})
+            payload = self.request(
+                "POST",
+                url,
+                params=query,
+                data={"smiles": smiles},
+                check=_check_properties,
+            )
         except CompoundNotFound:
             return []
         return [_to_record(row) for row in _property_rows(payload)[:max_records]]
@@ -274,10 +287,14 @@ class PubChemClient:
         )
 
     def substructure_search(
-        self, smiles: str, max_records: int = 25
+        self, smiles: str, max_records: int = 25, **options: str
     ) -> list[CompoundRecord]:
-        """Compounds that contain ``smiles`` as a substructure."""
-        return self.structure_search("fastsubstructure", smiles, max_records)
+        """Compounds that contain ``smiles`` as a substructure.
+
+        PubChem ignores stereo and isotope labels unless ``options`` asks for them,
+        e.g. ``Stereo="exact"`` or ``MatchIsotopes="true"``.
+        """
+        return self.structure_search("fastsubstructure", smiles, max_records, **options)
 
     def exact_match(
         self,
@@ -299,15 +316,21 @@ class PubChemClient:
     # Per-compound information
     # ------------------------------------------------------------------ #
 
-    def compound_json(self, cid: int, operation: str) -> dict[str, Any]:
+    def compound_json(
+        self, cid: int, operation: str, check: Check | None = None
+    ) -> dict[str, Any]:
         """``GET /compound/cid/{cid}/{operation}/JSON``."""
         if cid < 1:
             raise BadQuery("CID must be a positive integer")
         return self.request(
-            "GET", f"{self.base_url}/compound/cid/{cid}/{operation}/JSON"
+            "GET",
+            f"{self.base_url}/compound/cid/{cid}/{operation}/JSON",
+            check=check,
         )
 
-    def view_data(self, cid: int, heading: str) -> dict[str, Any]:
+    def view_data(
+        self, cid: int, heading: str, check: Check | None = None
+    ) -> dict[str, Any]:
         """PUG View record for one heading of a compound page."""
         if cid < 1:
             raise BadQuery("CID must be a positive integer")
@@ -315,13 +338,16 @@ class PubChemClient:
             "GET",
             f"{self.view_url}/data/compound/{cid}/JSON",
             params={"heading": heading},
+            check=check,
         )
 
-    def view_index(self, cid: int) -> dict[str, Any]:
+    def view_index(self, cid: int, check: Check | None = None) -> dict[str, Any]:
         """PUG View table of contents of a compound page."""
         if cid < 1:
             raise BadQuery("CID must be a positive integer")
-        return self.request("GET", f"{self.view_url}/index/compound/{cid}/JSON")
+        return self.request(
+            "GET", f"{self.view_url}/index/compound/{cid}/JSON", check=check
+        )
 
     # ------------------------------------------------------------------ #
     # Transport
@@ -333,14 +359,22 @@ class PubChemClient:
         url: str,
         params: Mapping[str, Any] | None = None,
         data: Mapping[str, Any] | None = None,
+        check: Check | None = None,
     ) -> dict[str, Any]:
-        """Send a request (or answer it from the cache) and return the JSON body."""
+        """Send a request (or answer it from the cache) and return the JSON body.
+
+        ``check`` runs on the body before it is cached; if it raises, the body is
+        not cached and the error propagates. A cached body that fails ``check`` is
+        ignored and the request goes to PubChem, which replaces the entry.
+        """
         key = ResponseCache.key(method, url, params, data) if self.cache else ""
         cached = self._cache_get(key)
-        if cached is not None:
+        if cached is not None and (check is None or _passes(check, cached)):
             return cached
         response = self._send(method, url, params, data)
         payload = self._handle(response)
+        if check is not None:
+            check(payload)
         if isinstance(
             payload, dict
         ):  # PubChem answers with an object; cache only those
@@ -396,7 +430,18 @@ class PubChemClient:
             except httpx.TimeoutException as exc:
                 raise PubChemTimeout(f"PubChem did not answer in time: {exc}") from exc
             except httpx.HTTPError as exc:
-                raise PubChemError(f"Request to PubChem failed: {exc}") from exc
+                if not isinstance(exc, RETRY_ERRORS) or attempt == self.max_retries:
+                    raise PubChemError(f"Request to PubChem failed: {exc}") from exc
+                logger.warning(
+                    "PubChem request failed with %s (attempt %d/%d), retrying in %.1fs",
+                    type(exc).__name__,
+                    attempt,
+                    self.max_retries,
+                    delay,
+                )
+                time.sleep(delay)
+                delay *= 2
+                continue
 
             if (
                 response.status_code in RETRY_STATUSES
@@ -444,6 +489,19 @@ class PubChemClient:
         if status in RETRY_STATUSES:
             raise PubChemUnavailable(f"PubChem is busy ({status}): {message}")
         raise PubChemError(f"PubChem returned HTTP {status}: {message}")
+
+
+def _passes(check: Check, payload: dict[str, Any]) -> bool:
+    try:
+        check(payload)
+    except Exception:  # any parse failure means "not usable"; the caller refetches
+        return False
+    return True
+
+
+def _check_properties(payload: dict[str, Any]) -> None:
+    for row in _property_rows(payload):
+        _to_record(row)
 
 
 def _property_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
