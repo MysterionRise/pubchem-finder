@@ -119,6 +119,17 @@ def test_service_validates_smiles():
     assert service.medchem_profile("CCO").canonical_smiles == "CCO"
 
 
+def test_group_by_scaffold_uses_largest_component():
+    # A counter-ion with its own ring must not start a second series.
+    hits = [
+        SimilarityHit(cid=1, similarity=0.9, smiles="Oc1ccccc1"),
+        SimilarityHit(cid=2, similarity=0.8, smiles="Oc1ccccc1.c1ccncc1"),
+    ]
+    groups = medchem.group_by_scaffold(hits)
+    assert [g.scaffold for g in groups] == ["c1ccccc1"]
+    assert groups[0].cids == [1, 2]
+
+
 def test_group_by_scaffold():
     hits = [
         SimilarityHit(cid=1, similarity=0.9, smiles="CC(=O)Oc1ccccc1C(=O)O"),
