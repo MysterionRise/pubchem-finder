@@ -89,6 +89,32 @@ def test_an_aromatic_ring_is_not_a_saturated_one():
     assert drawing.diff_highlights([cyclohexane], benzene)[0] == [[0, 1, 2, 3, 4, 5]]
 
 
+def test_the_picture_does_not_depend_on_how_the_reference_is_written():
+    """The reference's core was laid on its first match, so cyclohexylbenzene
+    written with the phenyl first drew benzene as all new and toluene's ring as
+    new, while the other spelling drew only the methyl. Both must agree."""
+    mols = [Chem.MolFromSmiles(s) for s in ("c1ccccc1", "Cc1ccccc1", "Clc1ccccc1")]
+    results = [
+        drawing.diff_highlights(mols, Chem.MolFromSmiles(ref))[0]
+        for ref in ("C1CCCCC1c1ccccc1", "c1ccccc1C1CCCCC1")
+    ]
+    assert results == [[[], [0], [0]], [[], [0], [0]]]
+
+
+def test_a_drug_is_not_all_new_against_a_reference_written_either_way():
+    """Drug scale of the same bug: atorvastatin against cyclohexylbenzene. The
+    phenyl of atorvastatin is shared with the reference, so its six atoms must
+    not be highlighted, whichever way the reference is written."""
+    atorvastatin = Chem.MolFromSmiles(
+        "CC(C)C1=C(C(=C(N1CCC(CC(CC(=O)O)O)O)C2=CC=C(C=C2)F)C3=CC=CC=C3)C(=O)NC4=CC=CC=C4"
+    )
+    for ref in ("C1CCC(CC1)c1ccccc1", "c1ccccc1C1CCCCC1"):
+        diff = drawing.diff_highlights([atorvastatin], Chem.MolFromSmiles(ref))
+        highlighted = diff[0][0]
+        assert not set(highlighted) & set(range(19, 25)), ref
+        assert len(highlighted) < atorvastatin.GetNumAtoms(), ref
+
+
 def test_a_ring_fused_on_does_not_mark_the_rings_next_to_it():
     """Requiring every bond order to match exactly was tried first: diazepam
     against alprazolam then had 15 of 22 atoms highlighted, both benzene rings
