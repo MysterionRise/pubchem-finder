@@ -359,7 +359,7 @@ def search(
             if found.truncated:
                 cut.append(row.id)
             return [
-                {"rank": rank, **hit.model_dump()}
+                _hit_row(row.smiles, rank, hit)
                 for rank, hit in enumerate(found.hits, start=1)
             ]
 
@@ -467,7 +467,7 @@ def substructure(
             found = run(row.smiles)
             _warn_once(found.warning, warned)
             return [
-                {"rank": rank, **hit.model_dump()}
+                _hit_row(row.smiles, rank, hit)
                 for rank, hit in enumerate(found.hits, start=1)
             ]
 
@@ -622,7 +622,8 @@ TRIAGE_COLUMNS = [
 SUBSTRUCTURE_COLUMNS = [
     "rank",
     "cid",
-    "smiles",
+    "query_smiles",
+    "hit_smiles",
     "iupac_name",
     "molecular_formula",
     "molecular_weight",
@@ -632,12 +633,20 @@ SEARCH_COLUMNS = [
     "rank",
     "cid",
     "similarity",
-    "smiles",
+    "query_smiles",
+    "hit_smiles",
     "iupac_name",
     "molecular_formula",
     "molecular_weight",
     "pubchem_url",
 ]
+
+
+def _hit_row(query: str, rank: int, hit: BaseModel) -> dict[str, Any]:
+    """One batch row per hit. `smiles` stays the query: the hit's goes in `hit_smiles`."""
+    fields = hit.model_dump()
+    hit_smiles = fields.pop("smiles", None)
+    return {"rank": rank, "query_smiles": query, "hit_smiles": hit_smiles, **fields}
 
 
 def _batch_requested(smiles: str | None, input_file: Path | None) -> bool:
