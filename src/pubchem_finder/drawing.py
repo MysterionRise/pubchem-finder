@@ -15,6 +15,7 @@ Highlight modes:
   (green raises similarity, pink lowers it).
 """
 
+import functools
 import io
 import time
 from collections.abc import Sequence
@@ -357,9 +358,29 @@ def _draw_options() -> Draw.MolDrawOptions:
     return options
 
 
+# Pillow's built-in font has no glyph for characters such as µ and draws a box
+# instead, so captions use the first of these that is installed.
+_CAPTION_FONTS = (
+    "DejaVuSans.ttf",
+    "Arial.ttf",
+    "arial.ttf",
+    "LiberationSans-Regular.ttf",
+)
+
+
+@functools.cache
+def _caption_font() -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for name in _CAPTION_FONTS:
+        try:
+            return ImageFont.truetype(name, LEGEND_FONT_SIZE)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=LEGEND_FONT_SIZE)
+
+
 def _legend_lines(legend: str, size: int) -> list[str]:
     """Wrap to the caption's pixel width, keeping a fixed font and at most three lines."""
-    font = ImageFont.load_default(size=LEGEND_FONT_SIZE)
+    font = _caption_font()
     width = size - 2 * LEGEND_PADDING
     paragraphs = [" ".join(p.split()) for p in legend.splitlines() if p.strip()]
     lines: list[str] = []
@@ -393,7 +414,7 @@ def _legend_height(lines: Sequence[str]) -> int:
 def _draw_legend(
     panel: PILImage.Image, lines: Sequence[str], size: int, x: int, y: int
 ) -> None:
-    font = ImageFont.load_default(size=LEGEND_FONT_SIZE)
+    font = _caption_font()
     draw = ImageDraw.Draw(panel)
     for i, line in enumerate(lines):
         draw.text(
