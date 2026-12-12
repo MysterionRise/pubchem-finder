@@ -14,6 +14,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `pubchem similarity` and `pubchem_similarity_search` rank PubChem's candidates by ECFP4 before cutting to `max_records`, instead of re-sorting the first N PubChem listed (#155). Each query now asks PubChem for up to 200 candidates, a larger request than before, even with a small `--max`. `truncated` in JSON output now means the 200-candidate cap was reached, not that `max_records` was; a consumer that treated `truncated` as "raise max" should read it as "try a higher threshold" instead, and it is false for queries that previously reported true.
 - Retry transient PubChem connection, read and server-protocol failures with the existing attempt budget and backoff, including read-only POST lookups (#199).
 - Molecule captions use a readable fixed font, wrap to three lines, and end in an ellipsis when longer, in both grids and similarity maps. The triage prompt asks for short captions and lists alert names in the text (part of #221).
 - The `compare` tool description and `ecfp4_tanimoto` field explain that its 2048-bit fingerprint can give a different score from the 1024-bit search default for the same pair. The scores and fingerprint settings are unchanged (#220).

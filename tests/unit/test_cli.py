@@ -1805,10 +1805,12 @@ def test_pubchem_commands(pubchem_knowledge_api):
     as_json = runner.invoke(
         app, ["pubchem", "similarity", aspirin, "--max", "4", "--json"]
     )
-    assert json.loads(as_json.output)["truncated"] is True
+    assert json.loads(as_json.output)["truncated"] is False
     assert (
-        "more exist"
-        in runner.invoke(app, ["pubchem", "similarity", aspirin, "--max", "4"]).output
+        "cap reached"
+        not in runner.invoke(
+            app, ["pubchem", "similarity", aspirin, "--max", "4"]
+        ).output
     )
 
     sub = runner.invoke(app, ["pubchem", "substructure", "c1ccccc1O"])

@@ -34,7 +34,7 @@ def test_similarity_search_request_and_ranking(pubchem_knowledge_api):
         request.url
     )
     assert request.url.params["Threshold"] == "85"
-    assert request.url.params["MaxRecords"] == "10"
+    assert request.url.params["MaxRecords"] == "200"  # the candidate cap, not 10
     assert b"smiles=" in request.content
 
     assert result.search == "similarity"
@@ -77,9 +77,21 @@ def test_remote_scores_match_the_local_index(built_home, aspirin_smiles):
         assert remote[cid] == pytest.approx(score, abs=1e-4)
 
 
-def test_truncated_when_max_records_reached(pubchem_knowledge_api):
+def test_similarity_keeps_the_closest_candidates_not_the_first_listed(
+    pubchem_knowledge_api,
+):
+    # PubChem lists aspirin (identical, score 1.0) after two less similar hits.
+    result = service.pubchem_similarity_search(ASPIRIN, threshold=85, max_records=2)
+    assert result.hits[0].cid == 2244
+    assert result.hits[0].ecfp4_similarity == 1.0
+    assert len(result.hits) == 2
+    assert "Ranked 4 PubChem candidates" in result.note
+
+
+def test_not_truncated_below_candidate_cap(pubchem_knowledge_api):
     result = service.pubchem_similarity_search(ASPIRIN, max_records=4)
-    assert result.truncated is True
+    assert result.truncated is False
+    assert "cap" not in result.note
 
 
 def test_substructure_and_exact(pubchem_knowledge_api):

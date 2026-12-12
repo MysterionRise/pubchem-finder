@@ -1362,7 +1362,13 @@ def _emit_hits(result: RemoteSearchResults, as_json: bool) -> None:
     if as_json:
         typer.echo(result.model_dump_json(indent=2))
         return
-    more = " (more exist; raise --max)" if result.truncated else ""
+    if not result.truncated:
+        more = ""
+    elif result.search == "similarity":
+        # Similarity ranks a fixed candidate pool, so only a higher threshold narrows it.
+        more = " (candidate cap reached; closer analogues may exist, try a higher --threshold)"
+    else:
+        more = " (more exist; raise --max)"
     typer.echo(f"{len(result.hits)} PubChem {result.search} hit(s){more}")
     # Stderr keeps stdout's hit rows unchanged for scripts that parse them.
     if result.note:

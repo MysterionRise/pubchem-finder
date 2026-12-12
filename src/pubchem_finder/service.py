@@ -491,6 +491,14 @@ SIMILARITY_NOTE = (
     "is computed here on ECFP4 (Morgan radius 2, 1024 bits, the local index default), "
     "so it is comparable with similarity_search; hits are sorted by it."
 )
+SIMILARITY_CANDIDATES = MAX_SEARCH_RECORDS
+SIMILARITY_RANKED_NOTE = (
+    " Ranked {n} PubChem candidates by ECFP4 and kept the top {max_records}."
+)
+SIMILARITY_CAP_NOTE = (
+    " PubChem returned the cap of {cap} candidates, so closer analogues may exist "
+    "beyond them: try a higher threshold."
+)
 SUBSTRUCTURE_NOTE = (
     "Every hit contains the query as a substructure. PubChem returns at most max_records "
     "hits; they are sorted by ecfp4_similarity to the query, so close analogues come first."
@@ -565,19 +573,32 @@ def pubchem_similarity_search(
     max_records: int = 25,
     home: Path | str | None = None,
 ) -> RemoteSearchResults:
-    """Similar compounds across all of PubChem (PubChem's fast 2D similarity search)."""
+    """Similar compounds across all of PubChem, the closest ``max_records`` by ECFP4.
+
+    PubChem picks its candidates by its own fingerprint and lists them in its own
+    order, so up to ``SIMILARITY_CANDIDATES`` are fetched and ranked before the cut.
+    """
+    if not 1 <= max_records <= MAX_SEARCH_RECORDS:
+        raise BadQuery(f"max_records must be between 1 and {MAX_SEARCH_RECORDS}")
     mol = parse_smiles(smiles)
+    candidates = SIMILARITY_CANDIDATES
     records = get_client(home).similarity_search(
-        smiles, threshold=threshold, max_records=max_records
+        smiles, threshold=threshold, max_records=candidates
     )
+    capped = len(records) >= candidates
+    note = SIMILARITY_NOTE.format(threshold=threshold) + SIMILARITY_RANKED_NOTE.format(
+        n=len(records), max_records=max_records
+    )
+    if capped:
+        note += SIMILARITY_CAP_NOTE.format(cap=candidates)
     return RemoteSearchResults(
         query_smiles=smiles,
         search="similarity",
         threshold=threshold,
         max_records=max_records,
-        truncated=len(records) >= max_records,
-        hits=_rank(mol, records),
-        note=SIMILARITY_NOTE.format(threshold=threshold),
+        truncated=capped,
+        hits=_rank(mol, records)[:max_records],
+        note=note,
     )
 
 
