@@ -89,6 +89,32 @@ def test_an_aromatic_ring_is_not_a_saturated_one():
     assert drawing.diff_highlights([cyclohexane], benzene)[0] == [[0, 1, 2, 3, 4, 5]]
 
 
+def test_the_picture_does_not_depend_on_how_the_reference_is_written():
+    """The reference's core was laid on its first match, so cyclohexylbenzene
+    written with the phenyl first drew benzene as all new and toluene's ring as
+    new, while the other spelling drew only the methyl. Both must agree."""
+    mols = [Chem.MolFromSmiles(s) for s in ("c1ccccc1", "Cc1ccccc1", "Clc1ccccc1")]
+    results = [
+        drawing.diff_highlights(mols, Chem.MolFromSmiles(ref))[0]
+        for ref in ("C1CCCCC1c1ccccc1", "c1ccccc1C1CCCCC1")
+    ]
+    assert results == [[[], [0], [0]], [[], [0], [0]]]
+
+
+def test_a_drug_is_not_all_new_against_a_reference_written_either_way():
+    """Drug scale of the same bug: atorvastatin against cyclohexylbenzene. The
+    phenyl of atorvastatin is shared with the reference, so its six atoms must
+    not be highlighted, whichever way the reference is written."""
+    atorvastatin = Chem.MolFromSmiles(
+        "CC(C)C1=C(C(=C(N1CCC(CC(CC(=O)O)O)O)C2=CC=C(C=C2)F)C3=CC=CC=C3)C(=O)NC4=CC=CC=C4"
+    )
+    for ref in ("C1CCC(CC1)c1ccccc1", "c1ccccc1C1CCCCC1"):
+        diff = drawing.diff_highlights([atorvastatin], Chem.MolFromSmiles(ref))
+        highlighted = diff[0][0]
+        assert not set(highlighted) & set(range(19, 25)), ref
+        assert len(highlighted) < atorvastatin.GetNumAtoms(), ref
+
+
 def test_a_ring_fused_on_does_not_mark_the_rings_next_to_it():
     """Requiring every bond order to match exactly was tried first: diazepam
     against alprazolam then had 15 of 22 atoms highlighted, both benzene rings
@@ -373,6 +399,43 @@ def test_atom_contributions_identical_molecule_is_all_non_negative():
     assert any(w > 0 for w in weights)
 
 
+def test_symmetric_atoms_share_their_weight():
+    # Biphenyl and toluene share ring bits that the symmetric ring CH atoms also set;
+    # each atom must still get its own positive share, not zero.
+    biphenyl = Chem.MolFromSmiles("c1ccc(cc1)-c1ccccc1")
+    toluene = Chem.MolFromSmiles("Cc1ccccc1")
+    weights = drawing.atom_contributions(toluene, biphenyl)
+    zero_or_less = [i for i, w in enumerate(weights) if w <= 0]
+    assert not zero_or_less, f"atoms without a positive weight: {zero_or_less}"
+
+
+def test_symmetric_atoms_share_their_weight_matches_rdkit():
+    # Same weights as RDKit's GetAtomicWeightsForFingerprintGenerator with Tanimoto.
+    from rdkit import DataStructs
+    from rdkit.Chem import rdFingerprintGenerator
+    from rdkit.Chem.Draw import SimilarityMaps
+
+    # Added after RDKit 2024.9, the oldest version pyproject.toml allows (the lowest job).
+    if not hasattr(SimilarityMaps, "GetAtomicWeightsForFingerprintGenerator"):
+        pytest.skip("RDKit lacks GetAtomicWeightsForFingerprintGenerator")
+
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+    toluene = Chem.MolFromSmiles("Cc1ccccc1")
+    for smiles in ("c1ccc(cc1)-c1ccccc1", "c1ccccc1", "Cc1ccccc1"):
+        probe = Chem.MolFromSmiles(smiles)
+        expected = SimilarityMaps.GetAtomicWeightsForFingerprintGenerator(
+            toluene, probe, generator, metric=DataStructs.TanimotoSimilarity
+        )
+        assert drawing.atom_contributions(toluene, probe) == pytest.approx(expected)
+
+
+def test_toluene_against_itself_colours_every_atom():
+    toluene = Chem.MolFromSmiles("Cc1ccccc1")
+    weights = drawing.atom_contributions(toluene, toluene)
+    zero_or_less = [i for i, w in enumerate(weights) if w <= 0]
+    assert not zero_or_less, f"atoms without a positive weight: {zero_or_less}"
+
+
 @pytest.mark.parametrize(
     ("kwargs", "error", "match"),
     [
@@ -463,7 +526,9 @@ def test_long_captions_render_readable_rows_without_clipping(mode, legend):
     ).convert("RGB")
     assert img.size == (300, 300)
     caption = img.crop((0, 232, 300, 300))
-    bands = _dark_row_bands(caption)
+    # A band of one or two rows is an underscore or descender of the line above,
+    # which some TrueType fonts draw apart from the rest of the line.
+    bands = [band for band in _dark_row_bands(caption) if len(band) > 2]
     assert len(bands) == 3
     assert all(len(band) >= 10 for band in bands)
     # A clipped single line reaches a panel edge; wrapped captions leave padding.
@@ -478,7 +543,7 @@ def test_long_captions_render_readable_rows_without_clipping(mode, legend):
 )
 def test_legend_layout_is_bounded_in_pixels(size, legend):
     lines = drawing._legend_lines(legend, size)
-    font = ImageFont.load_default(size=16)
+    font = drawing._caption_font()
     assert 1 <= len(lines) <= 3
     assert all(font.getlength(line) <= size - 16 for line in lines)
     if len(legend) > 100 or "fourth" in legend:
@@ -488,7 +553,7 @@ def test_legend_layout_is_bounded_in_pixels(size, legend):
 
 
 @pytest.mark.parametrize("mode", ["none", "similarity_map"])
-def test_unicode_caption_uses_the_existing_pillow_font(mode):
+def test_unicode_caption_uses_the_caption_font(mode):
     legend = "IC50 5 µM"
     img = image(
         drawing.draw_grid([ASPIRIN], [legend], highlight=mode, reference=SALICYLIC)
@@ -499,7 +564,7 @@ def test_unicode_caption_uses_the_existing_pillow_font(mode):
         (150, 6),
         legend,
         fill="black",
-        font=ImageFont.load_default(size=16),
+        font=drawing._caption_font(),
         anchor="mt",
     )
     assert caption.tobytes() == expected.tobytes()
@@ -519,3 +584,36 @@ def test_mixed_captions_keep_grid_rows_and_empty_cells(mode):
     ).convert("RGB")
     assert img.size == (300, 300)
     assert img.crop((150, 150, 300, 300)).getextrema() == ((255, 255),) * 3
+
+
+def test_similarity_map_captions_draw_non_ascii_characters():
+    def caption(text: str) -> bytes:
+        return drawing.draw_grid(
+            ["CCO"], legends=[text], highlight="similarity_map", reference="CCN"
+        )
+
+    # A private-use character has no glyph in any font, so it is drawn as the
+    # missing-glyph box; the micro sign must not be drawn as that box either.
+    assert caption("IC50 5 µM") != caption("IC50 5 M"), (
+        "micro sign is drawn as a missing-glyph box"
+    )
+
+
+def test_caption_font_falls_back_without_truetype_fonts(monkeypatch):
+    real_truetype = ImageFont.truetype
+
+    def no_named_font(font, *args, **kwargs):
+        if isinstance(font, str):
+            raise OSError("no TrueType font installed")
+        return real_truetype(font, *args, **kwargs)
+
+    monkeypatch.setattr(drawing.ImageFont, "truetype", no_named_font)
+    drawing._caption_font.cache_clear()
+    try:
+        png = drawing.draw_grid(
+            ["CCO"], legends=["IC50 5 µM"], highlight="similarity_map", reference="CCN"
+        )
+        assert drawing._caption_font() is not None
+    finally:
+        drawing._caption_font.cache_clear()
+    assert png.startswith(b"\x89PNG")
