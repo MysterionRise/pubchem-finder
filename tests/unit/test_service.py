@@ -88,6 +88,20 @@ def test_smarts_atoms_are_refused_where_a_smiles_belongs():
     assert service.properties("CC#N").molecular_formula == "C2H3N"
 
 
+@pytest.mark.parametrize(
+    ("smiles", "canonical"),
+    [
+        # (E)-cyclooctene, PubChem CID 5463599, with its hydrogens written out.
+        ("[H]/C1=C(/[H])CCCCCC1", "C1=C/CCCCCC/1"),
+        # (Z)-cyclooctene, the same explicit-hydrogen form, the other way round.
+        ("C1(/[H])=C(/[H])CCCCCC1", "C1=C\\CCCCCC/1"),
+        ("[H]/C1=C(/Cl)CCCCCC1", "Cl/C1=C\\CCCCCC1"),
+    ],
+)
+def test_explicit_hydrogens_keep_ring_double_bond_geometry(smiles, canonical):
+    assert service.properties(smiles).canonical_smiles == canonical
+
+
 def test_properties_aspirin(aspirin_smiles):
     props = service.properties(aspirin_smiles)
     assert props.input_smiles == aspirin_smiles
