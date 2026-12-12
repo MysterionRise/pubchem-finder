@@ -165,16 +165,31 @@ def profile(mol: Chem.Mol, input_smiles: str) -> MedchemProfile:
     )
 
 
+def _largest_component(mol: Chem.Mol) -> Chem.Mol:
+    """The heaviest fragment of ``mol``; a salt's counter-ion must not add a series."""
+    frags = Chem.GetMolFrags(mol, asMols=True)
+    if len(frags) <= 1:
+        return mol
+    largest: Chem.Mol = max(
+        frags, key=lambda f: (f.GetNumHeavyAtoms(), Chem.MolToSmiles(f))
+    )
+    return largest
+
+
 def group_by_scaffold(hits: Sequence[SimilarityHit]) -> list[ScaffoldGroup]:
-    """Group hits by Murcko scaffold, best-scoring group first; order within a
-    group follows the input order."""
+    """Group hits by Murcko scaffold of their largest component, best-scoring group
+    first; order within a group follows the input order."""
     groups: dict[str, ScaffoldGroup] = {}
     for hit in hits:
         mol = Chem.MolFromSmiles(hit.smiles) if hit.smiles else None
         # A hit can be a polymer-sized PubChem record; Murcko scaffolds of those
         # take tens of seconds, so they group under "?" like unparsable ones.
         too_big = mol is not None and mol.GetNumAtoms() > MAX_ATOMS
-        key = murcko_scaffold(mol) if mol is not None and not too_big else "?"
+        key = (
+            murcko_scaffold(_largest_component(mol))
+            if mol is not None and not too_big
+            else "?"
+        )
         group = groups.get(key)
         if group is None:
             groups[key] = ScaffoldGroup(
