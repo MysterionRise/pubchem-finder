@@ -15,6 +15,7 @@ Highlight modes:
   (green raises similarity, pink lowers it).
 """
 
+import functools
 import io
 import time
 from collections.abc import Sequence
@@ -40,6 +41,7 @@ from .core.limits import (
     check_one_structure,
     check_smiles_atoms,
 )
+from .core.smiles import parse_user_smiles
 
 Highlight = Literal["none", "smarts", "diff", "similarity_map"]
 MAX_MOLECULES = 24
@@ -79,7 +81,7 @@ def _parse(smiles: Sequence[str]) -> list[Chem.Mol]:
         check_length(s.strip(), f"SMILES at position {i + 1}")
         check_one_structure(s.strip(), f"SMILES at position {i + 1}")
         check_smiles_atoms(s.strip(), f"SMILES at position {i + 1}")
-        mol = Chem.MolFromSmiles(s.strip()) if s.strip() else None
+        mol = parse_user_smiles(s.strip()) if s.strip() else None
         if mol is None:
             raise MoleculeValidationError(f"Invalid SMILES at position {i + 1}: {s!r}")
         mols.append(check_atoms(mol, f"The molecule at position {i + 1}"))
@@ -357,9 +359,29 @@ def _draw_options() -> Draw.MolDrawOptions:
     return options
 
 
+# Pillow's built-in font has no glyph for characters such as µ and draws a box
+# instead, so captions use the first of these that is installed.
+_CAPTION_FONTS = (
+    "DejaVuSans.ttf",
+    "Arial.ttf",
+    "arial.ttf",
+    "LiberationSans-Regular.ttf",
+)
+
+
+@functools.cache
+def _caption_font() -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for name in _CAPTION_FONTS:
+        try:
+            return ImageFont.truetype(name, LEGEND_FONT_SIZE)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=LEGEND_FONT_SIZE)
+
+
 def _legend_lines(legend: str, size: int) -> list[str]:
     """Wrap to the caption's pixel width, keeping a fixed font and at most three lines."""
-    font = ImageFont.load_default(size=LEGEND_FONT_SIZE)
+    font = _caption_font()
     width = size - 2 * LEGEND_PADDING
     paragraphs = [" ".join(p.split()) for p in legend.splitlines() if p.strip()]
     lines: list[str] = []
@@ -393,7 +415,7 @@ def _legend_height(lines: Sequence[str]) -> int:
 def _draw_legend(
     panel: PILImage.Image, lines: Sequence[str], size: int, x: int, y: int
 ) -> None:
-    font = ImageFont.load_default(size=LEGEND_FONT_SIZE)
+    font = _caption_font()
     draw = ImageDraw.Draw(panel)
     for i, line in enumerate(lines):
         draw.text(
@@ -485,6 +507,10 @@ def draw_grid(
         (ref,) = _parse([reference])
     if highlight == "smarts" and not smarts:
         raise InvalidInput("highlight='smarts' needs a SMARTS pattern")
+    if smarts and highlight != "smarts":
+        raise InvalidInput(
+            "smarts is only used with highlight='smarts'; set that or drop smarts"
+        )
 
     if highlight == "similarity_map":
         total = sum(m.GetNumAtoms() for m in mols)

@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `examples/openai_agents.py`: an OpenAI Agents SDK agent with pubchem-finder's tools over MCP (#106).
 - `compound_properties` and `props` include the molecular formula (#162).
 - Add `pubchem exact --max` and `max_records` for `pubchem_exact_match` (1 to 200, default 25). The result limit can now be raised when the search reaches it (#162).
 - `examples/langgraph_client.py`: a LangGraph agent with pubchem-finder's tools over MCP (#34).
@@ -15,6 +16,9 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - `pubchem similarity` and `pubchem_similarity_search` rank PubChem's candidates by ECFP4 before cutting to `max_records`, instead of re-sorting the first N PubChem listed (#155). Each query now asks PubChem for up to 200 candidates, a larger request than before, even with a small `--max`. `truncated` in JSON output now means the 200-candidate cap was reached, not that `max_records` was; a consumer that treated `truncated` as "raise max" should read it as "try a higher threshold" instead, and it is false for queries that previously reported true.
+- MCP output schemas now declare `pubchem_url` for compound records, search
+  hits, and bioactivity summaries, matching the fields returned by the tools
+  (#233).
 - Retry transient PubChem connection, read and server-protocol failures with the existing attempt budget and backoff, including read-only POST lookups (#199).
 - Molecule captions use a readable fixed font, wrap to three lines, and end in an ellipsis when longer, in both grids and similarity maps. The triage prompt asks for short captions and lists alert names in the text (part of #221).
 - The `compare` tool description and `ecfp4_tanimoto` field explain that its 2048-bit fingerprint can give a different score from the 1024-bit search default for the same pair. The scores and fingerprint settings are unchanged (#220).
@@ -130,6 +134,8 @@ All notable changes to this project are documented here. The format follows
   and every attempt resumes at the bytes already in the `.part` file. The directory listing
   is retried the same way. A permanent answer (a 404, a checksum file that cannot be read)
   still fails on the first try (#121).
+
+
 
 ## [2.2.3] - 2026-11-11
 

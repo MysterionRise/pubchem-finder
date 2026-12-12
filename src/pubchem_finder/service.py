@@ -26,6 +26,7 @@ from .core.limits import (
     check_one_structure,
     check_smiles_atoms,
 )
+from .core.smiles import parse_user_smiles
 from .data import parsers
 from .data.cache import CacheStats, ResponseCache
 from .data.pug_rest import (
@@ -121,9 +122,7 @@ def parse_smiles(smiles: str) -> Chem.Mol:
     check_length(smiles.strip())
     check_one_structure(smiles.strip())
     check_smiles_atoms(smiles.strip())
-    mol: Chem.Mol | None = (
-        Chem.MolFromSmiles(smiles.strip()) if smiles.strip() else None
-    )
+    mol: Chem.Mol | None = parse_user_smiles(smiles.strip()) if smiles.strip() else None
     if mol is None:
         raise MoleculeValidationError(f"Invalid SMILES: {smiles!r}")
     return check_atoms(mol)
