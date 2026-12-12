@@ -96,6 +96,7 @@ AnnotationHeading = Literal[
 ANNOTATION_HEADINGS: tuple[str, ...] = get_args(AnnotationHeading)
 
 RETRY_STATUSES = frozenset({429, 502, 503, 504})
+RETRY_ERRORS = (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)
 MAX_SEARCH_RECORDS = 200
 
 # Parses a response body and raises if the caller cannot use it. Only bodies that
@@ -150,8 +151,8 @@ class PubChemClient:
         timeout: Per-request timeout in seconds.
         client: Optional preconfigured ``httpx.Client`` (tests, custom proxies).
         min_interval: Minimum seconds between requests (PubChem allows 5/s).
-        max_retries: Attempts on 429, 502, 503 or a gateway 504 before raising
-            ``PubChemUnavailable`` (``PubChemTimeout`` for the 504).
+        max_retries: Maximum attempts on transient connection, read or server-protocol
+            failures, or on 429, 502, 503 or a gateway 504.
         cache: Optional on-disk cache for successful responses.
         view_url: PUG View root.
     """
@@ -429,7 +430,18 @@ class PubChemClient:
             except httpx.TimeoutException as exc:
                 raise PubChemTimeout(f"PubChem did not answer in time: {exc}") from exc
             except httpx.HTTPError as exc:
-                raise PubChemError(f"Request to PubChem failed: {exc}") from exc
+                if not isinstance(exc, RETRY_ERRORS) or attempt == self.max_retries:
+                    raise PubChemError(f"Request to PubChem failed: {exc}") from exc
+                logger.warning(
+                    "PubChem request failed with %s (attempt %d/%d), retrying in %.1fs",
+                    type(exc).__name__,
+                    attempt,
+                    self.max_retries,
+                    delay,
+                )
+                time.sleep(delay)
+                delay *= 2
+                continue
 
             if (
                 response.status_code in RETRY_STATUSES

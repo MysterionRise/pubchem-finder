@@ -13,6 +13,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Retry transient PubChem connection, read and server-protocol failures with the existing attempt budget and backoff, including read-only POST lookups (#199).
 - Molecule captions use a readable fixed font, wrap to three lines, and end in an ellipsis when longer, in both grids and similarity maps. The triage prompt asks for short captions and lists alert names in the text (part of #221).
 - The `compare` tool description and `ecfp4_tanimoto` field explain that its 2048-bit fingerprint can give a different score from the 1024-bit search default for the same pair. The scores and fingerprint settings are unchanged (#220).
 - Relative `--home` and `PUBCHEM_FINDER_HOME` values warn with the resolved data directory. They still resolve against the process working directory; use an absolute path in MCP client configurations (#231).
