@@ -89,6 +89,32 @@ def test_an_aromatic_ring_is_not_a_saturated_one():
     assert drawing.diff_highlights([cyclohexane], benzene)[0] == [[0, 1, 2, 3, 4, 5]]
 
 
+def test_the_picture_does_not_depend_on_how_the_reference_is_written():
+    """The reference's core was laid on its first match, so cyclohexylbenzene
+    written with the phenyl first drew benzene as all new and toluene's ring as
+    new, while the other spelling drew only the methyl. Both must agree."""
+    mols = [Chem.MolFromSmiles(s) for s in ("c1ccccc1", "Cc1ccccc1", "Clc1ccccc1")]
+    results = [
+        drawing.diff_highlights(mols, Chem.MolFromSmiles(ref))[0]
+        for ref in ("C1CCCCC1c1ccccc1", "c1ccccc1C1CCCCC1")
+    ]
+    assert results == [[[], [0], [0]], [[], [0], [0]]]
+
+
+def test_a_drug_is_not_all_new_against_a_reference_written_either_way():
+    """Drug scale of the same bug: atorvastatin against cyclohexylbenzene. The
+    phenyl of atorvastatin is shared with the reference, so its six atoms must
+    not be highlighted, whichever way the reference is written."""
+    atorvastatin = Chem.MolFromSmiles(
+        "CC(C)C1=C(C(=C(N1CCC(CC(CC(=O)O)O)O)C2=CC=C(C=C2)F)C3=CC=CC=C3)C(=O)NC4=CC=CC=C4"
+    )
+    for ref in ("C1CCC(CC1)c1ccccc1", "c1ccccc1C1CCCCC1"):
+        diff = drawing.diff_highlights([atorvastatin], Chem.MolFromSmiles(ref))
+        highlighted = diff[0][0]
+        assert not set(highlighted) & set(range(19, 25)), ref
+        assert len(highlighted) < atorvastatin.GetNumAtoms(), ref
+
+
 def test_a_ring_fused_on_does_not_mark_the_rings_next_to_it():
     """Requiring every bond order to match exactly was tried first: diazepam
     against alprazolam then had 15 of 22 atoms highlighted, both benzene rings
@@ -371,6 +397,43 @@ def test_atom_contributions_identical_molecule_is_all_non_negative():
     assert len(weights) == mol.GetNumAtoms()
     assert all(w >= 0 for w in weights)
     assert any(w > 0 for w in weights)
+
+
+def test_symmetric_atoms_share_their_weight():
+    # Biphenyl and toluene share ring bits that the symmetric ring CH atoms also set;
+    # each atom must still get its own positive share, not zero.
+    biphenyl = Chem.MolFromSmiles("c1ccc(cc1)-c1ccccc1")
+    toluene = Chem.MolFromSmiles("Cc1ccccc1")
+    weights = drawing.atom_contributions(toluene, biphenyl)
+    zero_or_less = [i for i, w in enumerate(weights) if w <= 0]
+    assert not zero_or_less, f"atoms without a positive weight: {zero_or_less}"
+
+
+def test_symmetric_atoms_share_their_weight_matches_rdkit():
+    # Same weights as RDKit's GetAtomicWeightsForFingerprintGenerator with Tanimoto.
+    from rdkit import DataStructs
+    from rdkit.Chem import rdFingerprintGenerator
+    from rdkit.Chem.Draw import SimilarityMaps
+
+    # Added after RDKit 2024.9, the oldest version pyproject.toml allows (the lowest job).
+    if not hasattr(SimilarityMaps, "GetAtomicWeightsForFingerprintGenerator"):
+        pytest.skip("RDKit lacks GetAtomicWeightsForFingerprintGenerator")
+
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+    toluene = Chem.MolFromSmiles("Cc1ccccc1")
+    for smiles in ("c1ccc(cc1)-c1ccccc1", "c1ccccc1", "Cc1ccccc1"):
+        probe = Chem.MolFromSmiles(smiles)
+        expected = SimilarityMaps.GetAtomicWeightsForFingerprintGenerator(
+            toluene, probe, generator, metric=DataStructs.TanimotoSimilarity
+        )
+        assert drawing.atom_contributions(toluene, probe) == pytest.approx(expected)
+
+
+def test_toluene_against_itself_colours_every_atom():
+    toluene = Chem.MolFromSmiles("Cc1ccccc1")
+    weights = drawing.atom_contributions(toluene, toluene)
+    zero_or_less = [i for i, w in enumerate(weights) if w <= 0]
+    assert not zero_or_less, f"atoms without a positive weight: {zero_or_less}"
 
 
 @pytest.mark.parametrize(

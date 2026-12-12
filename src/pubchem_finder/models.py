@@ -407,6 +407,12 @@ class AnnotationSection(BaseModel):
     n_total: int = Field(description="Annotations available before trimming")
     truncated: bool
     sources: list[str] = Field(description="Depositors of the annotations shown")
+    unread: list[str] = Field(
+        default_factory=list,
+        description="Entries PubChem has in this section that cannot be shown yet "
+        "(external tables, images), by section path, with row counts where PubChem "
+        "gives them. Read them on the compound's PubChem page",
+    )
 
 
 # --------------------------------------------------------------------------- #

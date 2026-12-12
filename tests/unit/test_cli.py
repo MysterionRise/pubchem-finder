@@ -1308,8 +1308,8 @@ def test_files_that_reuse_ids_for_other_compounds_are_not_merged(tmp_path):
     assert "error: ID 1 stands for different compounds" in message
     assert f"{ASPIRIN} in vendorA and {PARACETAMOL} in vendorB" in message
     assert "Give the records of vendorB other IDs" in message  # the new file
-    assert str(home / "chunks" / "vendorB.json") in message
     assert "Nothing was merged" in message
+    assert not (home / "chunks" / "vendorB.json").exists()
     # The index built before is as it was, and right.
     hits = json.loads(_search(home, ASPIRIN, "--json").output)["hits"]
     assert [(h["cid"], h["smiles"]) for h in hits] == [(1, ASPIRIN)]
@@ -1320,6 +1320,71 @@ def test_files_that_reuse_ids_for_other_compounds_are_not_merged(tmp_path):
     assert _sdf_build(home, a, b).exit_code == 0
     hits = json.loads(_search(home, PARACETAMOL, "--json").output)["hits"]
     assert [(h["cid"], h["smiles"]) for h in hits] == [(101, PARACETAMOL)]
+
+
+def test_refused_file_does_not_block_later_builds(tmp_path):
+    from tests.conftest import write_sdf
+
+    home = tmp_path / "home"
+    a = write_sdf(tmp_path / "vendorA.sdf", VENDOR_A, gz=False)
+    b = write_sdf(tmp_path / "vendorB.sdf", VENDOR_B, gz=False)
+    assert _sdf_build(home, a).exit_code == 0
+    refused = _sdf_build(home, a, b)
+    assert refused.exit_code == 1
+    # The refusal kept nothing: the next builds succeed and the status agrees.
+    later = runner.invoke(
+        app,
+        [
+            "index",
+            "build",
+            "--home",
+            str(home),
+            "--workers",
+            "1",
+            "--with-substructure",
+        ],
+    )
+    assert later.exit_code == 0, later.output
+    assert _sdf_build(home, a).exit_code == 0
+    status = _status(home)
+    assert status["chunks_built"] == status["chunks_in_index"] == 1
+
+
+def test_refused_rebuild_of_an_indexed_chunk_is_reported(tmp_path):
+    from tests.conftest import write_sdf
+
+    home = tmp_path / "home"
+    a = write_sdf(tmp_path / "vendorA.sdf", VENDOR_A, gz=False)
+    b = write_sdf(
+        tmp_path / "vendorB.sdf", [(101, PARACETAMOL, "p", "title")], gz=False
+    )
+    assert _sdf_build(home, a, b).exit_code == 0
+    # vendorB is indexed; changed so that its ID 1 clashes with vendorA's.
+    write_sdf(tmp_path / "vendorB.sdf", [(1, PARACETAMOL, "p", "title")], gz=False)
+    refused = _sdf_build(home, a, b)
+    assert refused.exit_code == 1
+    assert "vendorB is not kept as a chunk" in refused.output
+    # The index still lists vendorB, and status says it is behind its files.
+    status = _status(home)
+    assert status["unmerged_chunks"] == ["vendorB"]
+    assert status["chunks_in_index"] == 2
+    # Later builds are not blocked by it; the merge leaves vendorB out, with a warning.
+    later = runner.invoke(
+        app,
+        [
+            "index",
+            "build",
+            "--home",
+            str(home),
+            "--workers",
+            "1",
+            "--with-substructure",
+        ],
+    )
+    assert later.exit_code == 0, later.output
+    assert "vendorB: in the index, but no longer complete" in later.output
+    hits = json.loads(_search(home, ASPIRIN, "--json").output)["hits"]
+    assert [(h["cid"], h["smiles"]) for h in hits] == [(1, ASPIRIN)]
 
 
 def test_an_id_used_twice_in_one_file_is_not_merged(tmp_path):
@@ -1398,7 +1463,8 @@ def test_the_advice_names_the_file_that_is_new_or_changed(tmp_path):
     result = _sdf_build(home, merged, new)
     assert result.exit_code == 1
     assert "Give the records of alpha other IDs" in result.output
-    assert str(home / "chunks" / "alpha.json") in result.output
+    assert "alpha is not kept as a chunk" in result.output
+    assert not (home / "chunks" / "alpha.json").exists()
 
     # Both in the index, and then one of them changes into a clash.
     write_sdf(new, [(101, PARACETAMOL, "paracetamol", "title")], gz=False)
@@ -1408,7 +1474,7 @@ def test_the_advice_names_the_file_that_is_new_or_changed(tmp_path):
     assert result.exit_code == 1
     assert "ID 101 stands for different compounds" in result.output
     assert "Give the records of zeta other IDs" in result.output
-    assert str(home / "chunks" / "zeta.json") in result.output
+    assert "zeta is not kept as a chunk" in result.output
 
 
 def test_every_shared_id_is_checked_however_many(tmp_path, monkeypatch):
@@ -1459,7 +1525,6 @@ def test_every_shared_id_is_checked_however_many(tmp_path, monkeypatch):
     assert all("third" in (a[2], b[2]) for a, b in asked)
     # A file that changed is compared with the others again.
     asked.clear()
-    (tmp_path / "home" / "chunks" / "third.json").unlink()  # as the refusal says
     export(second, [*anions[:3], "CCCCC(=O)O", "[O-]C(=O)c1ccccc1"])
     assert _sdf_build(tmp_path / "home", first, second).exit_code == 0
     assert asked
