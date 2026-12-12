@@ -340,14 +340,14 @@ does it with the plain MCP client in under 50 lines (`uv run examples/mcp_client
 API key). For a LangGraph agent, see
 [examples/langgraph_client.py](https://github.com/MysterionRise/pubchem-finder/blob/master/examples/langgraph_client.py)
 (`OPENAI_API_KEY=... uv run examples/langgraph_client.py`). It uses
-LangChain's MCP adapter to connect the agent to the same MCP tools. Both examples
-start the server with `uvx --python 3.14 pubchem-finder mcp`.
+LangChain's MCP adapter to connect the agent to the same MCP tools.
+[examples/openai_agents.py](https://github.com/MysterionRise/pubchem-finder/blob/master/examples/openai_agents.py)
+does the same with the OpenAI Agents SDK (`uv run examples/openai_agents.py`, needs
+`OPENAI_API_KEY`). All three examples start the server with
+`uvx --python 3.14 pubchem-finder mcp`.
 
 Examples for other frameworks are welcome, see
 [Example: PydanticAI or LlamaIndex #107](https://github.com/MysterionRise/pubchem-finder/issues/107).
-
-[examples/openai_agents.py](https://github.com/MysterionRise/pubchem-finder/blob/master/examples/openai_agents.py)
-does the same with the OpenAI Agents SDK (`uv run examples/openai_agents.py`, needs `OPENAI_API_KEY`).
 
 ## What leaves your machine
 
