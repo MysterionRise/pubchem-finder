@@ -1,11 +1,15 @@
 """Tests for the on-disk PubChem response cache."""
 
+import json
+
 import httpx
 import pytest
 import respx
 
+from pubchem_finder import service
+from pubchem_finder.data import parsers
 from pubchem_finder.data.cache import ResponseCache
-from pubchem_finder.data.pug_rest import CompoundNotFound, PubChemClient
+from pubchem_finder.data.pug_rest import CompoundNotFound, PubChemClient, PubChemError
 from tests import pubchem_fixtures as fx
 
 
@@ -145,3 +149,47 @@ def test_only_json_objects_are_cached(cached_client):
         assert cached_client.request("GET", SYN_URL) == []
         assert cached_client.request("GET", SYN_URL) == []
     assert route.call_count == 2
+
+
+def test_unreadable_200_is_not_cached(cached_client):
+    # A 200 the client cannot read must not be stored: the next call asks PubChem again.
+    with respx.mock() as router:
+        route = router.get(url__regex=r".*compound/name/caffeine/property/.*")
+        route.side_effect = [
+            httpx.Response(200, json={"status": "maintenance"}),
+            httpx.Response(200, json=fx.table(fx.ASPIRIN)),
+        ]
+        with pytest.raises(PubChemError):
+            cached_client.lookup("caffeine")
+        assert cached_client.lookup("caffeine")[0].cid == 2244
+    assert route.call_count == 2
+
+
+def test_unreadable_description_is_not_cached_through_the_service(
+    cached_client, monkeypatch
+):
+    monkeypatch.setattr(service, "get_client", lambda home=None: cached_client)
+    with respx.mock() as router:
+        route = router.get(fx.REST + "/compound/cid/2244/description/JSON")
+        route.side_effect = [
+            httpx.Response(200, json={"status": "maintenance"}),
+            httpx.Response(200, json=fx.DESCRIPTION),
+        ]
+        with pytest.raises(PubChemError, match="Unexpected description response"):
+            service.pubchem_description(2244)
+        assert service.pubchem_description(2244).title == "Aspirin"
+    assert route.call_count == 2
+
+
+def test_cached_body_that_fails_check_is_refetched_and_replaced(cached_client):
+    url = cached_client.base_url + "/compound/cid/2244/description/JSON"
+    key = ResponseCache.key("GET", url, None, None)
+    cached_client.cache.put(key, json.dumps({"status": "maintenance"}).encode())
+    with respx.mock() as router:
+        route = router.get(url).respond(200, json=fx.DESCRIPTION)
+        payload = cached_client.compound_json(
+            2244, "description", check=parsers.parse_descriptions
+        )
+    assert route.call_count == 1
+    assert parsers.parse_descriptions(payload)[0] == "Aspirin"
+    assert json.loads(cached_client.cache.get(key)) == fx.DESCRIPTION
