@@ -88,7 +88,11 @@ class Comparison(BaseModel):
 
     smiles_a: str
     smiles_b: str
-    ecfp4_tanimoto: float = Field(description="Tanimoto on Morgan r=2, 2048 bits")
+    ecfp4_tanimoto: float = Field(
+        description="Tanimoto on Morgan r=2, 2048 bits. Search scores use 1024 bits "
+        "by default and can differ for the same pair; local search uses the "
+        "index's fingerprint settings"
+    )
     maccs_tanimoto: float = Field(description="Tanimoto on MACCS keys")
 
 
@@ -378,6 +382,11 @@ class Annotation(BaseModel):
     source: str | None = None
     url: str | None = None
     license: str | None = None
+    references: list[str] = Field(
+        default_factory=list,
+        description="Primary references for this value, as PubChem gives them "
+        "(e.g. a citation or 'PMID:...'). Empty when PubChem gives none",
+    )
 
 
 class AnnotationSection(BaseModel):

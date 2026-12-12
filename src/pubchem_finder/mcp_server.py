@@ -8,6 +8,7 @@ stdout: over stdio, stdout is the MCP transport.
 import asyncio
 import functools
 import logging
+import os
 import sys
 import weakref
 from collections.abc import Callable
@@ -27,6 +28,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from . import __version__, service
+from .config import HOME_ENV, relative_home_warning
 from .core.exceptions import PubChemFinderError
 from .data.pug_rest import (
     AnnotationHeading,
@@ -255,7 +257,9 @@ async def compare(smiles_a: str, smiles_b: str) -> Comparison:
 
     Returns Tanimoto similarity on ECFP4 (Morgan radius 2, 2048 bits) and on
     MACCS keys. 1.0 means identical fingerprints; above ~0.7 on ECFP4 is a close
-    analogue.
+    analogue. Search scores use 1024 bits by default and can differ for the same
+    pair: similarity_search uses the index's fingerprint settings, while PubChem
+    search tools always score on 1024 bits.
     """
     return await _run(service.compare, smiles_a, smiles_b)
 
@@ -456,7 +460,8 @@ async def draw_molecules(
 ) -> Image:
     """Draw 1-24 molecules as a PNG grid image the user can see.
 
-    legends: one caption per molecule (names or CIDs). highlight:
+    legends: one short caption per molecule (names or CIDs); wraps to three lines,
+    with an ellipsis for longer text. highlight:
     - "smarts": atoms matching the smarts pattern (e.g. a pharmacophore or an alert),
     - "diff": what each molecule adds relative to reference_smiles (atoms outside
       their maximum common substructure), with drawings aligned to the shared core.
@@ -645,7 +650,8 @@ def triage_structures(structures: str = "") -> str:
         "synthetic accessibility, Lipinski and Veber rules, PAINS/Brenk/NIH alerts. Show "
         "one table ranked from most to least promising, with the reason for each "
         "rank. Then draw the structures that have alerts with draw_molecules, their "
-        "alert names as legends, and say what each alert is about."
+        "index or CID and alert count as short legends. List the alert names in "
+        "the text and say what each alert is about."
     )
 
 
@@ -654,6 +660,8 @@ def main(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8000) ->
     logging.basicConfig(
         level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s"
     )
+    if warning := relative_home_warning(os.environ.get(HOME_ENV)):
+        print(f"warning: {warning}", file=sys.stderr)
     match transport:
         case "stdio":
             mcp.run(transport="stdio")
