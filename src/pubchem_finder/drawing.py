@@ -485,6 +485,10 @@ def draw_grid(
         (ref,) = _parse([reference])
     if highlight == "smarts" and not smarts:
         raise InvalidInput("highlight='smarts' needs a SMARTS pattern")
+    if smarts and highlight != "smarts":
+        raise InvalidInput(
+            "smarts is only used with highlight='smarts'; set that or drop smarts"
+        )
 
     if highlight == "similarity_map":
         total = sum(m.GetNumAtoms() for m in mols)
