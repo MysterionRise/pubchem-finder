@@ -646,6 +646,8 @@ async def test_pubchem_urls_are_declared_in_output_schemas():
 
         assert field_schema["type"] == "string", tool_name
         assert field_schema["readOnly"] is True, tool_name
+
+
 async def test_local_tools_do_not_queue_behind_pubchem_lookups(
     monkeypatch, aspirin_smiles
 ):
