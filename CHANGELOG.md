@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `pubchem similarity` and `pubchem_similarity_search` rank PubChem's candidates by ECFP4 before cutting to `max_records`, instead of re-sorting the first N PubChem listed (#155). Each query now asks PubChem for up to 200 candidates, a larger request than before, even with a small `--max`. `truncated` in JSON output now means the 200-candidate cap was reached, not that `max_records` was; a consumer that treated `truncated` as "raise max" should read it as "try a higher threshold" instead, and it is false for queries that previously reported true.
 - MCP output schemas now declare `pubchem_url` for compound records, search
   hits, and bioactivity summaries, matching the fields returned by the tools
   (#233).
