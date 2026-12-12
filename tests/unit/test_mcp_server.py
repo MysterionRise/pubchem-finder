@@ -90,8 +90,24 @@ async def test_compound_properties_structured(aspirin_smiles):
         )
     assert result.is_error is False
     assert result.structured_content["canonical_smiles"] == "CC(=O)Oc1ccccc1C(=O)O"
+    assert result.structured_content["molecular_weight"] == 180.159
+    assert result.structured_content["tpsa"] == 63.6
     assert result.structured_content["molecular_formula"] == "C9H8O4"
     assert result.structured_content["lipinski_ok"] is True
+
+
+@pytest.mark.parametrize("tool", ["compound_properties", "medchem_profile"])
+async def test_serialized_descriptors_match_for_equivalent_inputs(tool, aspirin_smiles):
+    keys = ("molecular_weight", "logp", "tpsa")
+    async with Client(mcp) as client:
+        for smiles in (aspirin_smiles, "OC(=O)c1ccccc1OC(C)=O"):
+            result = await client.call_tool(tool, {"smiles": smiles})
+            assert not result.is_error, result.content
+            assert tuple(result.structured_content[key] for key in keys) == (
+                180.159,
+                1.31,
+                63.6,
+            )
 
 
 async def test_invalid_smiles_is_tool_error(invalid_smiles):
@@ -362,7 +378,15 @@ async def test_find_analogues_prompt():
     text = await text_of(
         "find_analogues", {"compound": "ibuprofen", "threshold": "0.70"}
     )
-    assert "similarity_search with threshold=0.7 and group_by_scaffold=true" in text
+    assert (
+        "similarity_search with threshold=0.7, top_k=40 and group_by_scaffold=true"
+        in text
+    )
+    assert "of the best 40, not totals" in text
+    # Issue #191: with the default top_k the list was cut at 20 and its counts
+    # reported as totals; ask for more and say when the result is still cut.
+    assert "truncated=true" in text
+    assert "not totals" in text
     assert 'search_scope is "demo"' in text
     # PubChem's search sends the structure there: offered, not run unasked.
     assert "offer to run pubchem_similarity_search" in text
@@ -370,6 +394,16 @@ async def test_find_analogues_prompt():
     assert "also run" not in text
     default = await text_of("find_analogues", {"compound": "ibuprofen"})
     assert "threshold=0.6" in default
+
+
+@pytest.mark.parametrize("name", ["compound_dossier", "find_analogues"])
+@pytest.mark.parametrize("compound", ["", "   "])
+async def test_prompts_refuse_a_blank_compound(name, compound):
+    from mcp.shared.exceptions import MCPError
+
+    async with Client(mcp) as client:
+        with pytest.raises(MCPError, match="compound must be a name"):
+            await client.get_prompt(name, {"compound": compound})
 
 
 @pytest.mark.parametrize("threshold", ["abc", "0", "1.5"])
@@ -387,6 +421,8 @@ async def test_triage_structures_prompt():
     listed = await text_of("triage_structures", {"structures": "CCO,c1ccccc1,"})
     assert "these structures:\n- CCO\n- c1ccccc1\n" in listed
     assert "medchem_profile" in listed
+    assert "alert count as short legends" in listed
+    assert "List the alert names in the text" in listed
     empty = await text_of("triage_structures", {})
     assert "ask me for them as SMILES" in empty
     # The assistant has to pass on what standardizing changed.
@@ -488,3 +524,78 @@ async def test_oversized_smiles_get_a_tool_error_not_a_crash():
     assert result.is_error is True
     assert "the limit is 10,000" in result.content[0].text
     assert after.is_error is False
+
+
+async def test_local_tools_do_not_queue_behind_pubchem_lookups(
+    monkeypatch, aspirin_smiles
+):
+    """Lookups waiting for the PubChem rate limit must not take every worker thread."""
+    import time
+
+    import anyio
+    import httpx
+
+    from pubchem_finder.data.pug_rest import PubChemClient
+    from tests.pubchem_fixtures import ASPIRIN, table
+
+    def answer(request):
+        return httpx.Response(200, json=table(ASPIRIN))
+
+    pubchem = PubChemClient(
+        client=httpx.Client(transport=httpx.MockTransport(answer)),
+        min_interval=0.1,
+        cache=None,
+    )
+    monkeypatch.setattr("pubchem_finder.service.get_client", lambda home=None: pubchem)
+    async with Client(mcp) as client, anyio.create_task_group() as tasks:
+        for cid in range(1, 61):  # more than the default pool's 40 threads
+            tasks.start_soon(
+                client.call_tool,
+                "pubchem_lookup",
+                {"query": str(cid), "by": "cid"},
+            )
+        await anyio.sleep(0.3)  # let the lookups queue behind the rate limit
+        started = time.monotonic()
+        result = await client.call_tool(
+            "compound_properties", {"smiles": aspirin_smiles}
+        )
+        waited = time.monotonic() - started
+        # Measured: the other 50-odd lookups need not run to their end, six
+        # seconds behind the rate limit.
+        tasks.cancel_scope.cancel()
+    assert result.is_error is False
+    assert waited < 0.5, (
+        f"compound_properties waited {waited:.2f}s behind PubChem lookups"
+    )
+
+
+async def test_pubchem_limiter_is_not_shared_across_event_loops():
+    """A limiter is bound to the loop it was first used in, so each loop gets its own."""
+    import asyncio
+
+    import anyio
+
+    from pubchem_finder.mcp_server import _pubchem_limiter
+
+    async def limiter_in_new_loop():
+        return _pubchem_limiter()
+
+    here = _pubchem_limiter()
+    there = await anyio.to_thread.run_sync(lambda: asyncio.run(limiter_in_new_loop()))
+    assert there is not here
+    assert _pubchem_limiter() is here
+
+
+async def test_compare_explains_why_search_scores_can_differ():
+    async with Client(mcp) as client:
+        listed = await client.list_tools()
+        tools = {tool.name: tool for tool in listed.tools}
+    compare = tools["compare"]
+    for description in (
+        compare.description,
+        compare.output_schema["properties"]["ecfp4_tanimoto"]["description"],
+    ):
+        assert "2048 bits" in description
+        assert "1024 bits" in description
+        assert "search" in description
+        assert "differ" in description

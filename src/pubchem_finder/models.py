@@ -1,6 +1,8 @@
 """Pydantic models shared by the CLI and the MCP server."""
 
-from pydantic import BaseModel, Field, computed_field
+from typing import Annotated
+
+from pydantic import BaseModel, Field, PlainSerializer, computed_field
 
 PUBCHEM_COMPOUND_URL = "https://pubchem.ncbi.nlm.nih.gov/compound/{cid}"
 
@@ -37,17 +39,24 @@ class LookupResult(BaseModel):
     compounds: list[CompoundRecord]
 
 
+def _round_descriptor(value: float) -> float:
+    return round(value, 3)
+
+
+Descriptor = Annotated[float, PlainSerializer(_round_descriptor)]
+
+
 class Properties(BaseModel):
     """RDKit descriptors for one structure."""
 
     input_smiles: str
     canonical_smiles: str
     molecular_formula: str
-    molecular_weight: float
-    logp: float
+    molecular_weight: Descriptor
+    logp: Descriptor
     num_h_donors: int
     num_h_acceptors: int
-    tpsa: float
+    tpsa: Descriptor
     num_rotatable_bonds: int
     num_aromatic_rings: int
     num_heavy_atoms: int
@@ -79,7 +88,11 @@ class Comparison(BaseModel):
 
     smiles_a: str
     smiles_b: str
-    ecfp4_tanimoto: float = Field(description="Tanimoto on Morgan r=2, 2048 bits")
+    ecfp4_tanimoto: float = Field(
+        description="Tanimoto on Morgan r=2, 2048 bits. Search scores use 1024 bits "
+        "by default and can differ for the same pair; local search uses the "
+        "index's fingerprint settings"
+    )
     maccs_tanimoto: float = Field(description="Tanimoto on MACCS keys")
 
 
@@ -118,13 +131,27 @@ class SimilarityResults(BaseModel):
         description="'index': the local index built with `index build`; 'demo': the "
         "built-in demo set of FDA-approved drugs, searched while no index is built",
     )
+    truncated: bool = Field(
+        default=False,
+        description="True when more compounds reach the threshold than top_k: hits "
+        "and scaffolds then hold only the best top_k, so their counts are not "
+        "totals. Raise top_k (up to 1000) to see more, or the threshold for a "
+        "list that is complete",
+    )
     note: str | None = Field(
         default=None,
-        description="What was searched, when it was the demo set; tell the user",
+        description="Caveats in a sentence each: that the demo set was searched, "
+        "that the list was cut at top_k; tell the user",
+    )
+    hint: str | None = Field(
+        default=None,
+        description="How to search all of PubChem or build a local index when "
+        "the demo set was searched",
     )
     hits: list[SimilarityHit]
     scaffolds: list["ScaffoldGroup"] | None = Field(
-        default=None, description="Hits grouped by Murcko scaffold, when requested"
+        default=None,
+        description="The hits returned, grouped by Murcko scaffold, when requested",
     )
     warning: str | None = Field(
         default=None,
@@ -146,7 +173,12 @@ class SubstructureResults(BaseModel):
     )
     note: str | None = Field(
         default=None,
-        description="What was searched, when it was the demo set; tell the user",
+        description="A one-sentence caveat about the demo set searched; tell the user",
+    )
+    hint: str | None = Field(
+        default=None,
+        description="How to search all of PubChem or build a local index when "
+        "the demo set was searched",
     )
     n_candidates: int = Field(
         description="Compounds that passed the fingerprint screen: an upper bound on matches"
@@ -350,6 +382,11 @@ class Annotation(BaseModel):
     source: str | None = None
     url: str | None = None
     license: str | None = None
+    references: list[str] = Field(
+        default_factory=list,
+        description="Primary references for this value, as PubChem gives them "
+        "(e.g. a citation or 'PMID:...'). Empty when PubChem gives none",
+    )
 
 
 class AnnotationSection(BaseModel):
@@ -388,17 +425,19 @@ class MedchemProfile(BaseModel):
     input_smiles: str
     canonical_smiles: str
     qed: float = Field(
-        description="Quantitative estimate of drug-likeness, 0 (poor) to 1"
+        description="Quantitative estimate of drug-likeness, 0 (poor) to 1, of the "
+        "structure without isotope labels"
     )
     sa_score: float | None = Field(
         default=None,
-        description="Synthetic accessibility, 1 (easy) to 10 (very hard); None if unavailable",
+        description="Synthetic accessibility, 1 (easy) to 10 (very hard), of the "
+        "structure without isotope labels; None if unavailable",
     )
-    molecular_weight: float
-    logp: float
+    molecular_weight: Descriptor
+    logp: Descriptor
     num_h_donors: int
     num_h_acceptors: int
-    tpsa: float
+    tpsa: Descriptor
     num_rotatable_bonds: int
     lipinski_violations: list[str] = Field(description="Broken Rule-of-Five criteria")
     veber_ok: bool = Field(description="Rotatable bonds <= 10 and TPSA <= 140")
