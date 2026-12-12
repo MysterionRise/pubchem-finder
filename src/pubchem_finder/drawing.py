@@ -23,7 +23,7 @@ from typing import Literal
 
 from PIL import Image as PILImage
 from PIL import ImageDraw, ImageFont
-from rdkit import Chem, DataStructs
+from rdkit import Chem
 from rdkit.Chem import (
     Draw,
     rdDepictor,
@@ -307,17 +307,37 @@ _MORGAN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
 
 def atom_contributions(reference: Chem.Mol, probe: Chem.Mol) -> list[float]:
     """How much each probe atom adds to its ECFP4 Tanimoto similarity with
-    ``reference``: similarity minus similarity without the bits centred on it."""
-    ref_fp = _MORGAN.GetFingerprint(reference)
-    atoms = list(range(probe.GetNumAtoms()))
-    full = DataStructs.TanimotoSimilarity(ref_fp, _MORGAN.GetFingerprint(probe))
+    ``reference``: similarity minus similarity without the bits whose environment
+    contains the atom (as in RDKit's GetAtomicWeightsForFingerprint).
+
+    Symmetry-equivalent atoms share bits, so removing only the environments centred
+    on the atom would leave those bits set and its weight at exactly 0.
+    """
+    ref_bits = set(_MORGAN.GetFingerprint(reference).GetOnBits())
+    info = rdFingerprintGenerator.AdditionalOutput()
+    info.AllocateBitInfoMap()
+    probe_bits = set(_MORGAN.GetFingerprint(probe, additionalOutput=info).GetOnBits())
+
+    # Every atom of every environment behind a bit (AtomToBits and AtomsPerBit are
+    # not both available across the supported RDKit versions, so use BitInfoMap).
+    bits_of_atom: list[set[int]] = [set() for _ in range(probe.GetNumAtoms())]
+    for bit, occurrences in info.GetBitInfoMap().items():
+        for center, radius in occurrences:
+            atoms = {center}
+            for bond in Chem.FindAtomEnvironmentOfRadiusN(probe, radius, center):
+                b = probe.GetBondWithIdx(bond)
+                atoms.update((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))
+            for atom in atoms:
+                bits_of_atom[atom].add(bit)
+
+    def tanimoto(bits: set[int]) -> float:
+        union = len(bits | ref_bits)
+        return len(bits & ref_bits) / union if union else 0.0
+
+    full = tanimoto(probe_bits)
     return [
-        full
-        - DataStructs.TanimotoSimilarity(
-            ref_fp,
-            _MORGAN.GetFingerprint(probe, fromAtoms=[a for a in atoms if a != i]),
-        )
-        for i in atoms
+        full - tanimoto(probe_bits - bits_of_atom[atom])
+        for atom in range(probe.GetNumAtoms())
     ]
 
 
