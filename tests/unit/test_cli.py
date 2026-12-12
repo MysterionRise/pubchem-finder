@@ -3469,3 +3469,23 @@ def test_absolute_home_override_does_not_warn_for_relative_env(tmp_path, monkeyp
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["home"] == str(tmp_path)
     assert result.stderr == ""
+
+
+def test_batch_substructure_keeps_the_query_structure_on_hit_rows(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("PUBCHEM_FINDER_DEMO", "1")
+    # `{**base, **hit}` let each hit's `smiles` replace the query's, so a row with
+    # hits lost the structure that was searched for. The hit gets its own column.
+    queries = tmp_path / "queries.csv"
+    queries.write_text("smiles,name\nc1ccccc1,benzene\n")
+    out = tmp_path / "out.csv"
+    result = runner.invoke(
+        app,
+        ["substructure", "-i", str(queries), "-o", str(out), "--home", str(tmp_path)],
+    )
+    assert result.exit_code == 0, result.output
+    rows = list(csv.DictReader(out.open(newline="")))
+    assert rows
+    assert {row["smiles"] for row in rows} == {"c1ccccc1"}
+    assert all(row["hit_smiles"] not in ("", "c1ccccc1") for row in rows)
