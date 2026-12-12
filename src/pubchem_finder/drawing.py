@@ -39,6 +39,7 @@ from .core.limits import (
     check_one_structure,
     check_smiles_atoms,
 )
+from .core.smiles import parse_user_smiles
 
 Highlight = Literal["none", "smarts", "diff", "similarity_map"]
 MAX_MOLECULES = 24
@@ -78,7 +79,7 @@ def _parse(smiles: Sequence[str]) -> list[Chem.Mol]:
         check_length(s.strip(), f"SMILES at position {i + 1}")
         check_one_structure(s.strip(), f"SMILES at position {i + 1}")
         check_smiles_atoms(s.strip(), f"SMILES at position {i + 1}")
-        mol = Chem.MolFromSmiles(s.strip()) if s.strip() else None
+        mol = parse_user_smiles(s.strip()) if s.strip() else None
         if mol is None:
             raise MoleculeValidationError(f"Invalid SMILES at position {i + 1}: {s!r}")
         mols.append(check_atoms(mol, f"The molecule at position {i + 1}"))
