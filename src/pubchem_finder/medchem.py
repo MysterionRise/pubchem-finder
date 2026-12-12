@@ -68,14 +68,49 @@ def sa_score(mol: Chem.Mol) -> float | None:
         return round(float(module.calculateScore(unlabelled(mol))), 2)
 
 
-def structural_alerts(mol: Chem.Mol) -> list[StructuralAlert]:
-    """PAINS, Brenk and NIH alerts matched by ``mol``."""
+def _input_atom_indices(mol: Chem.Mol, input_smiles: str) -> list[int]:
+    """Index in ``input_smiles`` of each atom of ``mol``.
+
+    The parser drops explicit hydrogens, so the indices of ``mol`` can differ
+    from the ones in the input string; this maps them back.
+    """
+    params = Chem.SmilesParserParams()
+    params.removeHs = False  # type: ignore[assignment]  # RDKit stub types this as the params class
+    full = Chem.MolFromSmiles(input_smiles, params)
+    if full is None:
+        raise ValueError(f"cannot re-parse {input_smiles!r} to map atom indices")
+    if full.GetNumAtoms() == mol.GetNumAtoms():
+        return list(range(mol.GetNumAtoms()))
+    for atom in full.GetAtoms():
+        atom.SetIntProp("_input_index", atom.GetIdx())
+    stripped = Chem.RemoveHs(full)
+    if stripped.GetNumAtoms() != mol.GetNumAtoms():
+        # Refuse rather than report indices that may point at the wrong atoms.
+        raise ValueError(
+            f"cannot map atom indices of {input_smiles!r}: parser kept "
+            f"{mol.GetNumAtoms()} atoms, hydrogen removal kept {stripped.GetNumAtoms()}"
+        )
+    return [atom.GetIntProp("_input_index") for atom in stripped.GetAtoms()]
+
+
+def structural_alerts(
+    mol: Chem.Mol, input_smiles: str | None = None
+) -> list[StructuralAlert]:
+    """PAINS, Brenk and NIH alerts matched by ``mol``.
+
+    Atom indices refer to ``input_smiles`` when given, else to ``mol``.
+    """
+    index_of = (
+        _input_atom_indices(mol, input_smiles)
+        if input_smiles is not None
+        else list(range(mol.GetNumAtoms()))
+    )
     alerts = []
     for entry in _filter_catalog().GetMatches(mol):
         props = set(entry.GetPropList())
         atoms = sorted(
             {
-                pair[1]
+                index_of[pair[1]]
                 for match in entry.GetFilterMatches(mol)
                 for pair in match.atomPairs
             }
@@ -110,7 +145,7 @@ def profile(mol: Chem.Mol, input_smiles: str) -> MedchemProfile:
         violations.append("H-bond donors > 5")
     if props["num_h_acceptors"] > 10:
         violations.append("H-bond acceptors > 10")
-    alerts = structural_alerts(mol)
+    alerts = structural_alerts(mol, input_smiles)
     return MedchemProfile(
         input_smiles=input_smiles,
         canonical_smiles=Chem.MolToSmiles(mol),
