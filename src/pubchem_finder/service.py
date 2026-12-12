@@ -791,6 +791,7 @@ def pubchem_annotations(
         raise PubChemError(f"Unexpected PUG View response: {exc}") from exc
     try:
         title, annotations = parsers.parse_annotations(payload)
+        unread = parsers.unread_entries(payload)
     except parsers.PayloadError as exc:
         raise PubChemError(f"Unexpected PUG View response: {exc}") from exc
     kept, truncated = parsers.trim_annotations(annotations, max_chars)
@@ -803,6 +804,7 @@ def pubchem_annotations(
         n_total=len(annotations),
         truncated=truncated,
         sources=sources,
+        unread=unread,
     )
 
 
