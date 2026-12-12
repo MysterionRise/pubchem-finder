@@ -407,6 +407,16 @@ async def test_draw_molecules_returns_png_image():
     assert "reference" in bad.content[0].text
 
 
+async def test_draw_molecules_refuses_smarts_without_smarts_highlight():
+    async with Client(mcp) as client:
+        ignored = await client.call_tool(
+            "draw_molecules",
+            {"smiles": ["CC(=O)Oc1ccccc1C(=O)O"], "smarts": "C(=O)O"},
+        )
+    assert ignored.is_error is True, "smarts without highlight must be refused"
+    assert "highlight='smarts'" in ignored.content[0].text
+
+
 async def test_medchem_profile_and_scaffold_grouping(built_home, monkeypatch):
     monkeypatch.setenv("PUBCHEM_FINDER_HOME", str(built_home))
     async with Client(mcp) as client:
