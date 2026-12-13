@@ -8,6 +8,7 @@ Successful responses can be cached on disk (see :mod:`.cache`).
 
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -206,7 +207,7 @@ class PubChemClient:
             limit: Maximum number of records to return.
 
         Raises:
-            BadQuery: empty query or unknown namespace, or PubChem rejected it.
+            BadQuery: empty query, malformed InChIKey, unknown namespace, or PubChem rejected it.
             CompoundNotFound: nothing matched.
             PubChemUnavailable: PubChem kept answering 429, 502 or 503.
             PubChemError: any other failure.
@@ -218,6 +219,27 @@ class PubChemClient:
             raise BadQuery(f"Unknown namespace {by!r}; use one of {NAMESPACES}")
         if limit < 1:
             raise BadQuery("limit must be >= 1")
+
+        if by == "inchikey":
+            if query.lower().startswith("inchikey="):
+                query = query[9:].strip()
+            if query.lower().startswith("inchi="):
+                raise BadQuery(
+                    "This is an InChI, not an InChIKey. Supply its InChIKey instead."
+                )
+            # InChI Trust's technical FAQ defines the 14-10-1 ASCII-letter form.
+            # Retain PubChem connectivity searches with the first 14-letter block.
+            if (
+                re.fullmatch(
+                    r"[A-Z]{14}(?:-[A-Z]{10}-[A-Z])?", query, re.ASCII | re.IGNORECASE
+                )
+                is None
+            ):
+                raise BadQuery(
+                    "Expected a 27-character InChIKey (14-10-1 letters) "
+                    "or its 14-letter connectivity block."
+                )
+            query = query.upper()
 
         props = ",".join(PROPERTIES)
         if by == "smiles":
