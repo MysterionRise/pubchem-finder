@@ -351,6 +351,7 @@ def test_bioactivity(pubchem_knowledge_api):
     result = service.pubchem_bioactivity(2244)
     assert result.tested is True
     assert result.n_assays == 6
+    assert result.outcomes == {"Active": 4, "Inactive": 1, "Inconclusive": 1}
     assert result.top_targets[0].target_accession == "P23219"
     untested = service.pubchem_bioactivity(5)
     assert untested.tested is False
