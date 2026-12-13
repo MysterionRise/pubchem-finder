@@ -617,3 +617,37 @@ def test_caption_font_falls_back_without_truetype_fonts(monkeypatch):
     finally:
         drawing._caption_font.cache_clear()
     assert png.startswith(b"\x89PNG")
+
+
+@pytest.mark.parametrize("smiles", ["O", "[Na+]", "C", "Cl"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_single_atom_similarity_map_keeps_the_drawing(smiles, mixed, monkeypatch):
+    rendered_atoms = []
+    render_map = drawing.SimilarityMaps.GetSimilarityMapFromWeights
+
+    def record_map(mol, *args, **kwargs):
+        rendered_atoms.append(mol.GetNumAtoms())
+        return render_map(mol, *args, **kwargs)
+
+    monkeypatch.setattr(
+        drawing.SimilarityMaps, "GetSimilarityMapFromWeights", record_map
+    )
+    mols = [smiles, "CCO"] if mixed else [smiles]
+    labels = ["single atom", "ethanol"] if mixed else ["single atom"]
+    img = image(
+        drawing.draw_grid(
+            mols, labels, size=200, highlight="similarity_map", reference=ASPIRIN
+        )
+    ).convert("RGB")
+    assert img.size == (200 * len(mols), 200)
+    assert rendered_atoms == ([3] if mixed else [])
+    for x in range(len(mols)):
+        # The molecule and its caption both render; a blank fallback would pass a PNG-only check.
+        assert (
+            min(img.crop((x * 200, 0, (x + 1) * 200, 172)).convert("L").getextrema())
+            < 128
+        )
+        assert (
+            min(img.crop((x * 200, 172, (x + 1) * 200, 200)).convert("L").getextrema())
+            < 128
+        )

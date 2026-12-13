@@ -134,7 +134,7 @@ All notable changes to this project are documented here. The format follows
   and every attempt resumes at the bytes already in the `.part` file. The directory listing
   is retried the same way. A permanent answer (a 404, a checksum file that cannot be read)
   still fails on the first try (#121).
-
+- Single-atom molecules in similarity-map drawings get an ordinary depiction instead of failing the whole image; other panels keep their similarity maps (part of #194).
 
 
 ## [2.2.3] - 2026-11-11
