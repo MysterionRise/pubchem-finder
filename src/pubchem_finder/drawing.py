@@ -437,10 +437,14 @@ def _similarity_map_png(
     map_height = size - caption_height
     drawer = rdMolDraw2D.MolDraw2DCairo(size, map_height)
     drawer.drawOptions().minFontSize = MIN_FONT_SIZE  # type: ignore[assignment]
-    weights = atom_contributions(reference, probe)
-    if any(weights):
-        weights, _ = SimilarityMaps.GetStandardizedWeights(weights)  # type: ignore[no-untyped-call]
-    SimilarityMaps.GetSimilarityMapFromWeights(probe, weights, draw2d=drawer)  # type: ignore[no-untyped-call]
+    if probe.GetNumAtoms() < 2:
+        # RDKit's contour renderer requires at least two atoms.
+        drawer.DrawMolecule(probe)
+    else:
+        weights = atom_contributions(reference, probe)
+        if any(weights):
+            weights, _ = SimilarityMaps.GetStandardizedWeights(weights)  # type: ignore[no-untyped-call]
+        SimilarityMaps.GetSimilarityMapFromWeights(probe, weights, draw2d=drawer)  # type: ignore[no-untyped-call]
     drawer.FinishDrawing()
     panel = PILImage.new("RGB", (size, size), "white")
     panel.paste(
