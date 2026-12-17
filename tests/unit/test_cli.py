@@ -1853,7 +1853,8 @@ def test_pubchem_commands(pubchem_knowledge_api):
     assert "more; raise --max-chars" in short.output
 
     bio = runner.invoke(app, ["pubchem", "bioactivity", "2244"])
-    assert "6 assays" in bio.output
+    assert "6 distinct assays" in bio.output
+    assert "Assays by outcome: Active 4" in bio.output
     assert "P23219" in bio.output
     assert "0.5 µM" in bio.output
     untested = runner.invoke(app, ["pubchem", "bioactivity", "5"])

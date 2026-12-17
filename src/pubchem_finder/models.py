@@ -354,8 +354,9 @@ class BioactivitySummary(BaseModel):
     tested: bool
     n_assays: int = Field(description="Distinct BioAssay AIDs")
     outcomes: dict[str, int] = Field(
-        description="Result counts by outcome. Results, not assays: one assay can "
-        "report several"
+        description="Distinct assay (AID) counts by outcome. An assay can report "
+        "different outcomes for different substances, so these counts can sum "
+        "to more than n_assays"
     )
     top_targets: list[TargetActivity] = Field(
         description="Targets with the most active assays, one row per gene. "
