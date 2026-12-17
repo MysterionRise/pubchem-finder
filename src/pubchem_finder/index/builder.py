@@ -16,6 +16,7 @@ import multiprocessing
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -142,8 +143,11 @@ def write_chunk(
     """
     params = dict(fp_params or DEFAULT_FP_PARAMS)
     paths.chunks.mkdir(parents=True, exist_ok=True)
-    h5_tmp = paths.chunk_h5(name).with_suffix(".h5.tmp")
-    pq_tmp = paths.chunk_parquet(name).with_suffix(".parquet.tmp")
+    # Unique per call: an orphaned worker from an earlier, killed build must not
+    # write into the temporary file of a later one.
+    token = uuid.uuid4().hex
+    h5_tmp = paths.chunk_h5(name).with_name(f"{name}.{token}.h5.tmp")
+    pq_tmp = paths.chunk_parquet(name).with_name(f"{name}.{token}.parquet.tmp")
     start = time.perf_counter()
 
     try:
@@ -265,7 +269,8 @@ def build_pattern_chunk(home: str, name: str) -> PatternChunkStats:
     rdBase.DisableLog("rdApp.*")
     paths = IndexPaths(Path(home))
     paths.pattern_chunks.mkdir(parents=True, exist_ok=True)
-    h5_tmp = paths.pattern_h5(name).with_suffix(".h5.tmp")
+    # Unique per call, as in write_chunk: an orphan must not reach a later build.
+    h5_tmp = paths.pattern_h5(name).with_name(f"{name}.{uuid.uuid4().hex}.h5.tmp")
     start = time.perf_counter()
     counts = {"ok": 0, "failed": 0}
 
@@ -302,6 +307,30 @@ def build_pattern_chunk(home: str, name: str) -> PatternChunkStats:
     return stats
 
 
+_PARENT_POLL_SECONDS = 0.5
+
+
+def _exit_with_parent(parent_pid: int) -> None:
+    """
+    Pool initializer: end this worker once the parent process is gone.
+
+    An idle worker blocks on the pool's call queue, and a busy one writes its chunk
+    after the parent was killed; neither notices by itself. A daemon thread that
+    watches the parent's pid stops both, so a killed build leaves no fingerprinting
+    running.
+    """
+    if os.name == "nt":
+        # os.getppid() keeps the original parent's id on Windows, so it cannot tell.
+        return
+
+    def watch() -> None:
+        while os.getppid() == parent_pid:
+            time.sleep(_PARENT_POLL_SECONDS)
+        os._exit(1)
+
+    threading.Thread(target=watch, name="parent-watch", daemon=True).start()
+
+
 def build_pattern_chunks(
     paths: IndexPaths,
     names: Sequence[str],
@@ -329,7 +358,12 @@ def build_pattern_chunks(
             report(build_pattern_chunk(str(paths.home), name))
         return built
     ctx = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=ctx,
+        initializer=_exit_with_parent,
+        initargs=(os.getpid(),),
+    ) as pool:
         futures = {
             pool.submit(build_pattern_chunk, str(paths.home), name): name
             for name in todo
@@ -500,7 +534,12 @@ def build_chunks(
         return report
 
     ctx = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=ctx,
+        initializer=_exit_with_parent,
+        initargs=(os.getpid(),),
+    ) as pool:
         pending: dict[Future[ChunkStats], tuple[SdfSource, Path]] = {}
 
         def drain(limit: int) -> None:
