@@ -1576,7 +1576,9 @@ def pubchem_bioactivity(
         typer.echo(f"CID {cid} has no BioAssay results in PubChem.")
         return
     outcomes = ", ".join(f"{k} {v:,}" for k, v in result.outcomes.items())
-    typer.echo(f"{result.n_assays:,} assays: {outcomes}")
+    typer.echo(f"{result.n_assays:,} distinct assays. Assays by outcome: {outcomes}")
+    if sum(result.outcomes.values()) > result.n_assays:
+        typer.echo("An assay can report more than one outcome.")
     for t in result.top_targets:
         typer.echo(
             f"  target {t.target_accession or '-'} (gene {t.target_gene_id or '-'}):"

@@ -228,7 +228,7 @@ def summarize_assays(
         return target[1] if target[0] == "gene" else None
 
     aids: set[int] = set()
-    outcomes: Counter[str] = Counter()
+    outcome_aids: dict[str, set[int]] = defaultdict(set)
     target_aids: dict[_Key, set[int]] = defaultdict(set)
     target_accessions: dict[_Key, Counter[str]] = defaultdict(Counter)
     potent: list[PotentResult] = []
@@ -241,7 +241,7 @@ def summarize_assays(
         aid = int(aid_text)
         aids.add(aid)
         outcome = (cell(cells, "outcome") or "Unspecified").capitalize()
-        outcomes[outcome] += 1
+        outcome_aids[outcome].add(aid)
         if outcome != "Active":
             continue
         accession, gene_id = cell(cells, "accession"), cell(cells, "gene_id")
@@ -284,7 +284,11 @@ def summarize_assays(
         cid=cid,
         tested=bool(aids),
         n_assays=len(aids),
-        outcomes=dict(outcomes.most_common()),
+        outcomes=dict(
+            Counter(
+                {outcome: len(ids) for outcome, ids in outcome_aids.items()}
+            ).most_common()
+        ),
         top_targets=[
             TargetActivity(
                 target_accession=_representative(

@@ -323,6 +323,11 @@ async def test_pubchem_knowledge_tools(pubchem_knowledge_api):
     assert syn.structured_content["cas_numbers"] == ["50-78-2"]
     assert "European Chemicals Agency (ECHA)" in ghs.structured_content["sources"]
     assert bio.structured_content["n_assays"] == 6
+    assert bio.structured_content["outcomes"] == {
+        "Active": 4,
+        "Inactive": 1,
+        "Inconclusive": 1,
+    }
     assert xrefs.structured_content["counts"]["PubMedID"] == 2
     assert desc.structured_content["title"] == "Aspirin"
     assert exact.structured_content["hits"][0]["cid"] == 2244

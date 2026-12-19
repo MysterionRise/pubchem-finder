@@ -16,7 +16,7 @@ from pubchem_finder.data.pug_rest import (
     PubChemTimeout,
     PubChemUnavailable,
 )
-from tests.conftest import CAFFEINE_ROW, fault, property_table
+from tests.conftest import ASPIRIN_ROW, CAFFEINE_ROW, fault, property_table
 
 
 def test_lookup_by_name(pubchem_api, fast_client):
@@ -43,9 +43,56 @@ def test_lookup_by_cid_and_limit(pubchem_api, fast_client):
     assert [r.cid for r in records] == [2244, 2519]
 
 
-def test_lookup_by_inchikey(pubchem_api, fast_client):
-    records = fast_client.lookup("BSYNRYMUTXBXSQ-UHFFFAOYSA-N", by="inchikey")
+@pytest.mark.parametrize(
+    "query",
+    [
+        "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+        "bsynrymutxbxsq-uhfffaoysa-n",
+        " InChIKey=BSYNRYMUTXBXSQ-UHFFFAOYSA-N ",
+        "inchikey= bsynrymutxbxsq-uhfffaoysa-n",
+    ],
+)
+def test_lookup_by_inchikey(pubchem_api, fast_client, query):
+    records = fast_client.lookup(query, by="inchikey")
     assert records[0].cid == 2244
+    assert "/inchikey/BSYNRYMUTXBXSQ-UHFFFAOYSA-N/" in str(
+        pubchem_api.calls.last.request.url
+    )
+
+
+@pytest.mark.parametrize(
+    "query", ["BSYNRYMUTXBXSQ", "bsynrymutxbxsq", "InChIKey=BSYNRYMUTXBXSQ"]
+)
+def test_lookup_by_connectivity_block(fast_client, query):
+    with respx.mock(base_url="https://pubchem.ncbi.nlm.nih.gov/rest/pug") as router:
+        route = router.get(path__regex=r"/compound/inchikey/BSYNRYMUTXBXSQ/property/.*")
+        route.respond(200, json=property_table(ASPIRIN_ROW))
+        assert fast_client.lookup(query, by="inchikey")[0].cid == 2244
+        assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "InChI=1S/H2O/h1H2",
+        "inchi=1S/H2O/h1H2",
+        "InChIKey=InChI=1S/H2O/h1H2",
+        "",
+        "InChIKey=",
+        "BSYNRYMUTXBXS",
+        "BSYNRYMUTXBXSQ-UHFFFAOYSA",
+        "BSYNRYMUTXBXSQ-UHFFFAOYSA-1",
+        "BSYNRYMUTXBXSQ-UHFFFAOYSA-N,BSYNRYMUTXBXSQ",
+        "BSYNRYMUTXBXSQ UHFFFAOYSA N",
+        "BßYNRYMUTXBXSQ-UHFFFAOYSA-N",
+    ],
+)
+def test_lookup_rejects_malformed_inchikey_before_request(fast_client, query):
+    with respx.mock(assert_all_called=False) as router:
+        router.route().respond(200, json=property_table(CAFFEINE_ROW))
+        with pytest.raises(BadQuery):
+            fast_client.lookup(query, by="inchikey")
+        assert router.calls.call_count == 0
 
 
 def test_lookup_by_smiles_uses_post_form(pubchem_api, fast_client):

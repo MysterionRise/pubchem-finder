@@ -16,10 +16,13 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - **Breaking:** batch `search -i` and `substructure -i` now write the query's structure in `smiles` on every row, including rows with hits. Before, `smiles` held the hit's structure on rows with hits. Consumers that read `smiles` as the hit's structure must read `hit_smiles` instead. The query is also in `query_smiles`, and `smiles` is not kept with the old meaning (#153).
+- InChIKey lookups reject an InChI or malformed key before any PubChem request, normalize letter case and an optional `InChIKey=` prefix, and retain 14-letter connectivity-block searches (part of #190).
+
 - `pubchem similarity` and `pubchem_similarity_search` rank PubChem's candidates by ECFP4 before cutting to `max_records`, instead of re-sorting the first N PubChem listed (#155). Each query now asks PubChem for up to 200 candidates, a larger request than before, even with a small `--max`. `truncated` in JSON output now means the 200-candidate cap was reached, not that `max_records` was; a consumer that treated `truncated` as "raise max" should read it as "try a higher threshold" instead, and it is false for queries that previously reported true.
 - MCP output schemas now declare `pubchem_url` for compound records, search
   hits, and bioactivity summaries, matching the fields returned by the tools
   (#233).
+- Bioactivity outcomes count each assay once per outcome rather than counting repeated substance/target rows; CLI and tool descriptions state the unit and allow an assay to have several outcomes (#189).
 - Retry transient PubChem connection, read and server-protocol failures with the existing attempt budget and backoff, including read-only POST lookups (#199).
 - Molecule captions use a readable fixed font, wrap to three lines, and end in an ellipsis when longer, in both grids and similarity maps. The triage prompt asks for short captions and lists alert names in the text (part of #221).
 - The `compare` tool description and `ecfp4_tanimoto` field explain that its 2048-bit fingerprint can give a different score from the 1024-bit search default for the same pair. The scores and fingerprint settings are unchanged (#220).
@@ -135,7 +138,7 @@ All notable changes to this project are documented here. The format follows
   and every attempt resumes at the bytes already in the `.part` file. The directory listing
   is retried the same way. A permanent answer (a 404, a checksum file that cannot be read)
   still fails on the first try (#121).
-
+- Single-atom molecules in similarity-map drawings get an ordinary depiction instead of failing the whole image; other panels keep their similarity maps (part of #194).
 
 
 ## [2.2.3] - 2026-11-11
