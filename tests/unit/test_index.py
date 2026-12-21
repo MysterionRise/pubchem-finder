@@ -1611,11 +1611,13 @@ def test_metadata_reads_again_when_a_file_changes_under_it(built_home, monkeypat
         index.metadata([2244])
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX per-thread signal masks")
 def test_interrupt_during_pattern_chunk_leaves_no_completed_chunk(
     tmp_path, sample_sdfs, monkeypatch
 ):
     """A Ctrl+C that RDKit's matcher would swallow must not mark a chunk done."""
     import signal
+    import threading
 
     from pubchem_finder.index.builder import build_pattern_chunk
 
@@ -1629,7 +1631,10 @@ def test_interrupt_during_pattern_chunk_leaves_no_completed_chunk(
         for _ in records:
             pass
         tb.open_file(path, "w").close()
-        os.kill(os.getpid(), signal.SIGINT)
+        # Aim at this thread, which blocks SIGINT. A process-directed kill can land
+        # on a native library thread (pyarrow, duckdb) that does not block it, and
+        # then the signal never reaches this thread's pending set.
+        signal.pthread_kill(threading.get_ident(), signal.SIGINT)
 
     monkeypatch.setattr(builder_mod, "create_db_file", swallowing_fingerprinter)
     previous = signal.getsignal(signal.SIGINT)
