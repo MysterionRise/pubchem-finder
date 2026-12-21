@@ -18,7 +18,13 @@ from rdkit.Chem import rdMolDescriptors
 
 from . import hints, medchem
 from .chemistry import MoleculeStandardizer, calculate_properties, is_druglike
-from .config import cache_enabled, cache_path, demo_enabled, resolve_home
+from .config import (
+    cache_enabled,
+    cache_max_bytes,
+    cache_path,
+    demo_enabled,
+    resolve_home,
+)
 from .core.exceptions import MoleculeValidationError, PubChemFinderError
 from .core.limits import (
     check_atoms,
@@ -108,7 +114,7 @@ def get_client(home: Path | str | None = None) -> PubChemClient:
             cache = None
             if cache_enabled():
                 try:
-                    cache = ResponseCache(cache_path(key))
+                    cache = ResponseCache(cache_path(key), max_bytes=cache_max_bytes())
                 except (OSError, sqlite3.Error) as exc:
                     logger.warning("PubChem response cache disabled: %s", exc)
             client = PubChemClient(cache=cache)
@@ -831,13 +837,17 @@ def pubchem_annotations(
 def cache_stats(home: Path | str | None = None) -> CacheStats | None:
     """Size of the PubChem response cache, or None if it does not exist."""
     path = cache_path(home)
-    return ResponseCache(path).stats() if path.exists() else None
+    if not path.exists():
+        return None
+    return ResponseCache(path, max_bytes=cache_max_bytes()).stats()
 
 
 def cache_clear(home: Path | str | None = None) -> int:
     """Empty the PubChem response cache; returns entries removed."""
     path = cache_path(home)
-    return ResponseCache(path).clear() if path.exists() else 0
+    # Open without the maintenance pass: clearing makes it moot, and it lets
+    # `cache clear` work even when that pass is what fails.
+    return ResponseCache(path, maintain=False).clear() if path.exists() else 0
 
 
 # --------------------------------------------------------------------------- #

@@ -1916,8 +1916,35 @@ def test_cache_commands(tmp_path):
     ResponseCache(tmp_path / "cache" / "pubchem-http.sqlite").put("k", b"v")
     info = runner.invoke(app, ["cache", "info", "--home", str(tmp_path)])
     assert "1 responses" in info.output
+    assert "limit 256 MB" in info.output
     cleared = runner.invoke(app, ["cache", "clear", "--home", str(tmp_path)])
     assert "Removed 1 cached responses" in cleared.output
+
+
+def test_cache_clear_skips_the_maintenance_pass(tmp_path, monkeypatch):
+    import sqlite3
+
+    from pubchem_finder.data.cache import ResponseCache
+
+    ResponseCache(tmp_path / "cache" / "pubchem-http.sqlite").put("k", b"v")
+
+    def broken(self, con):
+        raise sqlite3.OperationalError("database is locked")
+
+    # A failing pass must not stop `cache clear`, and clearing does not run it.
+    monkeypatch.setattr(ResponseCache, "_maintain", broken)
+    cleared = runner.invoke(app, ["cache", "clear", "--home", str(tmp_path)])
+    assert cleared.exit_code == 0, cleared.output
+    assert "Removed 1 cached responses" in cleared.output
+
+
+def test_cache_info_shows_no_limit(tmp_path, monkeypatch):
+    from pubchem_finder.data.cache import ResponseCache
+
+    monkeypatch.setenv("PUBCHEM_FINDER_CACHE_MAX_MB", "inf")
+    ResponseCache(tmp_path / "cache" / "pubchem-http.sqlite").put("k", b"v")
+    info = runner.invoke(app, ["cache", "info", "--home", str(tmp_path)])
+    assert "(no size limit)" in info.output
 
 
 def test_triage_single_and_json():

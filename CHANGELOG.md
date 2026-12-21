@@ -12,6 +12,14 @@ All notable changes to this project are documented here. The format follows
 - `compound_properties` and `props` include the molecular formula (#162).
 - Add `pubchem exact --max` and `max_records` for `pubchem_exact_match` (1 to 200, default 25). The result limit can now be raised when the search reaches it (#162).
 - `examples/langgraph_client.py`: a LangGraph agent with pubchem-finder's tools over MCP (#34).
+- The PubChem response cache no longer grows without bound (#122). Expired entries
+  are pruned when the cache is opened and periodically as it is written, and once the
+  file passes a size limit the oldest entries are dropped; the freed space is
+  reclaimed when the cache is opened, so the file shrinks. A failed pass is logged
+  and the cache keeps working. The limit is 256 MB by default and is read from
+  SQLite's page counters, so the common in-bounds case stays cheap; set
+  `PUBCHEM_FINDER_CACHE_MAX_MB` to change it (in megabytes) or to `inf` for no limit.
+  `cache info` shows the limit.
 
 ### Fixed
 
