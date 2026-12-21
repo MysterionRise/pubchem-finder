@@ -75,7 +75,7 @@ def cache_path(home: Path | str | None = None) -> Path:
 def cache_max_bytes() -> float:
     """The response cache's size limit in bytes (default 256 MB), set in megabytes
     with ``PUBCHEM_FINDER_CACHE_MAX_MB``. ``inf`` means no limit; an unreadable
-    value falls back to the default."""
+    or negative value falls back to the default."""
     from .data.cache import DEFAULT_MAX_BYTES
 
     raw = os.environ.get(CACHE_MAX_MB_ENV)
@@ -85,11 +85,11 @@ def cache_max_bytes() -> float:
         mb = float(raw)
     except ValueError:
         return DEFAULT_MAX_BYTES
+    if math.isnan(mb) or mb < 0:
+        return DEFAULT_MAX_BYTES
     if math.isinf(mb):
         return math.inf  # "no limit"; keep as a float so nothing overflows
-    if math.isnan(mb):
-        return DEFAULT_MAX_BYTES
-    return max(0, round(mb * 1_000_000))
+    return round(mb * 1_000_000)
 
 
 def data_dir_error(exc: OSError, home: Path | str | None = None) -> PubChemFinderError:

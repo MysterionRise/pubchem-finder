@@ -1,6 +1,9 @@
 """Tests for the on-disk PubChem response cache."""
 
 import json
+import logging
+import math
+import sqlite3
 
 import httpx
 import pytest
@@ -72,17 +75,20 @@ def test_size_limit_drops_the_oldest_first(tmp_path):
     clock = Clock()
     path = tmp_path / "cache.sqlite"
     bodies = {f"k{i}": os.urandom(4_000) for i in range(6)}  # incompressible
-    cache = ResponseCache(path, max_bytes=10_000, clock=clock)
+    cache = ResponseCache(path, max_bytes=30_000, clock=clock)
     for key, body in bodies.items():
         clock.now += 1
         cache.put(key, body)
     # Reopening trims to the cap, keeping the newest entries.
-    trimmed = ResponseCache(path, max_bytes=10_000, clock=clock)
+    trimmed = ResponseCache(path, max_bytes=30_000, clock=clock)
     stats = trimmed.stats()
-    assert stats.max_bytes == 10_000
+    assert stats.max_bytes == 30_000
     assert trimmed.get("k0") is None  # oldest evicted
     assert trimmed.get("k5") == bodies["k5"]  # newest kept
-    assert stats.entries <= 3  # only a few 4 KB bodies fit under 10 KB
+    # An empty cache file already uses about 16 KB (schema, table and index
+    # pages), so only a few 4 KB bodies fit under 30 KB.
+    assert stats.entries <= 3
+    assert stats.size_bytes <= 30_000
 
 
 def test_maintenance_runs_while_the_cache_is_used(tmp_path):
@@ -134,24 +140,83 @@ def test_no_limit_keeps_every_entry(tmp_path):
     assert cache.stats().entries == 6  # nothing evicted when there is no limit
 
 
-def test_the_file_shrinks_after_a_large_eviction(tmp_path):
+def test_the_file_shrinks_after_a_large_eviction(tmp_path, monkeypatch):
     import os
 
+    from pubchem_finder.data import cache as cache_mod
+
+    monkeypatch.setattr(cache_mod, "_VACUUM_MIN_FREE_BYTES", 50_000)
     clock = Clock()
     path = tmp_path / "cache.sqlite"
-    # Fill well past a small cap with incompressible bodies, then measure.
-    big = ResponseCache(path, max_bytes=40 * 1_000_000, clock=clock)
-    for i in range(400):
+    # Fill past a small cap with incompressible bodies, then measure.
+    big = ResponseCache(path, max_bytes=math.inf, clock=clock)
+    for i in range(40):
         clock.now += 1
-        big.put(f"k{i}", os.urandom(100_000))  # ~40 MB of bodies
+        big.put(f"k{i}", os.urandom(20_000))  # ~800 KB of bodies
     peak = path.stat().st_size
     # Reopen with a far smaller cap: the trim pass drops the oldest and the
     # freed pages are reclaimed, so the file on disk actually gets smaller.
-    trimmed = ResponseCache(path, max_bytes=5 * 1_000_000, clock=clock)
+    trimmed = ResponseCache(path, max_bytes=400_000, clock=clock)
     assert path.stat().st_size < peak
     assert trimmed.stats().size_bytes <= trimmed.max_bytes
     assert trimmed.get("k0") is None  # oldest gone
-    assert trimmed.get("k399") is not None  # newest kept
+    assert trimmed.get("k39") is not None  # newest kept
+
+
+def test_put_never_vacuums(tmp_path, monkeypatch):
+    import os
+
+    from pubchem_finder.data import cache as cache_mod
+
+    monkeypatch.setattr(cache_mod, "_VACUUM_MIN_FREE_BYTES", 1)
+    clock = Clock()
+    cache = ResponseCache(tmp_path / "cache.sqlite", max_bytes=50_000, clock=clock)
+    vacuums = []
+    monkeypatch.setattr(cache, "_vacuum", lambda: vacuums.append(1))
+    for i in range(cache_mod._MAINTAIN_EVERY * 2):
+        clock.now += 1
+        cache.put(f"k{i}", os.urandom(2_000))
+    # The periodic pass during writes trimmed the cache but left VACUUM to the
+    # next open, so no write paid for rewriting the whole file.
+    assert cache.stats().entries < cache_mod._MAINTAIN_EVERY * 2
+    assert vacuums == []
+
+
+@pytest.mark.parametrize(
+    "error", [sqlite3.OperationalError("locked"), OSError(28, "full")]
+)
+def test_a_failing_maintenance_pass_does_not_stop_the_cache(
+    tmp_path, monkeypatch, caplog, error
+):
+    def broken(self, con):
+        raise error
+
+    monkeypatch.setattr(ResponseCache, "_maintain", broken)
+    with caplog.at_level(logging.WARNING, logger="pubchem_finder.data.cache"):
+        cache = ResponseCache(tmp_path / "cache.sqlite")
+    assert "maintenance skipped" in caplog.text
+    cache.put("k", b"v")
+    assert cache.get("k") == b"v"
+
+
+def test_a_failing_vacuum_does_not_stop_the_cache(tmp_path, monkeypatch):
+    def broken(self):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(ResponseCache, "_maintain", lambda self, con: True)
+    monkeypatch.setattr(ResponseCache, "_vacuum", broken)
+    cache = ResponseCache(tmp_path / "cache.sqlite")
+    cache.put("k", b"v")
+    assert cache.get("k") == b"v"
+
+
+def test_negative_cache_max_mb_falls_back_to_the_default(monkeypatch):
+    from pubchem_finder.config import cache_max_bytes
+    from pubchem_finder.data.cache import DEFAULT_MAX_BYTES
+
+    for value in ("-5", "-inf"):
+        monkeypatch.setenv("PUBCHEM_FINDER_CACHE_MAX_MB", value)
+        assert cache_max_bytes() == DEFAULT_MAX_BYTES
 
 
 @pytest.fixture

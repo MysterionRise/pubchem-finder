@@ -11,12 +11,16 @@ it is opened and now and then as it is written, and once the file passes a size
 limit (256 MB by default, ``PUBCHEM_FINDER_CACHE_MAX_MB``) the oldest entries go
 first. The limit is measured against the space the file uses, read straight from
 SQLite's page counters, so the common case costs nothing; the row-by-row pass
-runs only when the file is actually over the limit, and the freed space is
-reclaimed with ``VACUUM`` so the file shrinks instead of staying at its largest.
+runs only when the file is actually over the limit. When the cache is opened,
+the freed space is reclaimed with ``VACUUM`` so the file shrinks instead of
+staying at its largest; the periodic pass during writes only deletes, and later
+writes reuse the freed pages. Maintenance is best-effort: if it fails (a lock
+held by another process, a full disk), the cache logs it and keeps working.
 """
 
 import hashlib
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -27,14 +31,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_TTL_SECONDS = 7 * 24 * 3600
 DEFAULT_MAX_BYTES = 256 * 1_000_000
 # Prune expired entries and trim to size once every this many writes, so a
 # long-lived cache stays bounded without paying for a sweep on each one.
 _MAINTAIN_EVERY = 100
-# Only VACUUM (which rewrites the whole file) when a maintenance pass freed at
-# least this much, so routine pruning stays cheap but a big eviction shrinks
-# the file instead of leaving it at its largest size.
+# Only VACUUM (which rewrites the whole file) on open when the maintenance pass
+# freed at least this much, so routine pruning stays cheap but a big eviction
+# shrinks the file instead of leaving it at its largest size.
 _VACUUM_MIN_FREE_BYTES = 16 * 1_000_000
 
 
@@ -51,9 +57,11 @@ class ResponseCache:
     Args:
         path: SQLite file; parent directories are created.
         ttl_seconds: Entries older than this are ignored and overwritten.
-        max_bytes: Soft cap on the stored bodies; the oldest entries are dropped
-            when it is exceeded.
+        max_bytes: Limit on the space the file uses; the oldest entries are
+            dropped when it is exceeded. ``math.inf`` means no limit.
         clock: Time source (tests).
+        maintain: Run the expiry/size pass (and ``VACUUM``) on open. ``False``
+            opens the cache as it is, e.g. to clear it.
     """
 
     def __init__(
@@ -62,6 +70,8 @@ class ResponseCache:
         ttl_seconds: float = DEFAULT_TTL_SECONDS,
         max_bytes: float = DEFAULT_MAX_BYTES,
         clock: Callable[[], float] = time.time,
+        *,
+        maintain: bool = True,
     ) -> None:
         self.path = Path(path)
         self.ttl_seconds = ttl_seconds
@@ -81,9 +91,23 @@ class ResponseCache:
             con.execute(
                 "CREATE INDEX IF NOT EXISTS responses_created ON responses (created)"
             )
-            reclaim = self._maintain(con)
-        if reclaim:
-            self._vacuum()
+        if maintain:
+            self._maintain_on_open()
+
+    def _maintain_on_open(self) -> None:
+        """Prune and trim, then VACUUM if a lot was freed; never fatal.
+
+        Every open takes SQLite's write lock for the expiry delete, so another
+        process holding it past the timeout, or a disk too full for ``VACUUM``,
+        must not stop the cache from being used.
+        """
+        try:
+            with self._connect() as con:
+                reclaim = self._maintain(con)
+            if reclaim:
+                self._vacuum()
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("PubChem response cache maintenance skipped: %s", exc)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -119,7 +143,6 @@ class ResponseCache:
         return zlib.decompress(row[0])
 
     def put(self, key: str, body: bytes) -> None:
-        reclaim = False
         with self._connect() as con:
             con.execute(
                 "INSERT OR REPLACE INTO responses (key, body, created) VALUES (?, ?, ?)",
@@ -127,9 +150,10 @@ class ResponseCache:
             )
             self._writes_since_maintenance += 1
             if self._writes_since_maintenance >= _MAINTAIN_EVERY:
-                reclaim = self._maintain(con)
-        if reclaim:
-            self._vacuum()
+                # Deletes only: no VACUUM here, which would rewrite the whole
+                # file while holding the lock inside a caller's request. Later
+                # writes reuse the freed pages, so the file does not grow.
+                self._maintain(con)
 
     @staticmethod
     def _used_bytes(con: sqlite3.Connection) -> int:
@@ -148,7 +172,8 @@ class ResponseCache:
         """Drop expired entries, then the oldest ones until under ``max_bytes``.
 
         Returns whether enough was freed to be worth a ``VACUUM`` afterwards
-        (which the caller runs, as it cannot run inside this transaction).
+        (which only the open path runs, as it cannot run inside this
+        transaction).
         """
         self._writes_since_maintenance = 0
         freed = con.execute(
@@ -171,20 +196,21 @@ class ResponseCache:
             "SELECT key, LENGTH(body) FROM responses ORDER BY created"
         ).fetchall()
         stored = sum(size for _, size in rows)
-        if stored <= 0:
-            return 0
+        dropped = 0
         # The limit is on the file, which is larger than the stored bodies
         # (page and index overhead). Shed the same proportion of body bytes so
-        # the file lands near the limit without measuring it row by row.
-        target = stored * (self.max_bytes / self._used_bytes(con))
-        drop: list[tuple[str]] = []
-        for key, size in rows:
-            if stored <= target:
-                break
-            drop.append((key,))
-            stored -= size
-        con.executemany("DELETE FROM responses WHERE key = ?", drop)
-        return len(drop)
+        # the file lands near the limit without measuring it row by row; the
+        # overhead does not shrink in step, so check again and repeat if that
+        # left the file just over.
+        while stored > 0 and (used := self._used_bytes(con)) > self.max_bytes:
+            target = stored * (self.max_bytes / used)
+            drop: list[tuple[str]] = []
+            while dropped < len(rows) and (stored > target or not drop):
+                drop.append((rows[dropped][0],))
+                stored -= rows[dropped][1]
+                dropped += 1
+            con.executemany("DELETE FROM responses WHERE key = ?", drop)
+        return dropped
 
     def _vacuum(self) -> None:
         """Reclaim freed pages so the file shrinks. Runs outside a transaction."""

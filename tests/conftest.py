@@ -329,6 +329,8 @@ def pytest_configure(config):
 
     os.environ["PUBCHEM_FINDER_HOME"] = tempfile.mkdtemp(prefix="pubchem-finder-tests-")
     os.environ["PUBCHEM_FINDER_CACHE"] = "0"
+    # A user's own cache size limit must not change what the cache tests see.
+    os.environ.pop("PUBCHEM_FINDER_CACHE_MAX_MB", None)
     # Tests of "no index" behaviour expect no index; demo tests turn it back on.
     os.environ["PUBCHEM_FINDER_DEMO"] = "0"
 

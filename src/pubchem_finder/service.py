@@ -845,7 +845,9 @@ def cache_stats(home: Path | str | None = None) -> CacheStats | None:
 def cache_clear(home: Path | str | None = None) -> int:
     """Empty the PubChem response cache; returns entries removed."""
     path = cache_path(home)
-    return ResponseCache(path).clear() if path.exists() else 0
+    # Open without the maintenance pass: clearing makes it moot, and it lets
+    # `cache clear` work even when that pass is what fails.
+    return ResponseCache(path, maintain=False).clear() if path.exists() else 0
 
 
 # --------------------------------------------------------------------------- #
