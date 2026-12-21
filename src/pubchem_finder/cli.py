@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import IO, Annotated, Any, cast
+from typing import IO, Annotated, Any, NoReturn, cast
 
 import typer
 from pydantic import BaseModel
@@ -195,6 +195,16 @@ def _warn_once(warning: str | None, seen: list[str]) -> None:
 def _some(names: list[str]) -> str:
     more = f" and {len(names) - 3} more" if len(names) > 3 else ""
     return ", ".join(names[:3]) + more
+
+
+def _interrupted() -> NoReturn:
+    """Ctrl+C during a build: one line, and exit 130 without a traceback. Chunks
+    and pattern chunks finished so far are kept, and a re-run carries on."""
+    typer.echo(
+        "interrupted: finished chunks are kept; run the command again to resume",
+        err=True,
+    )
+    raise typer.Exit(code=130)
 
 
 def _fail(exc: Exception) -> None:
@@ -1251,7 +1261,10 @@ def index_build(
         typer.echo(msg, err=True)
 
     if demo:
-        _build_demo(paths.home, say)
+        try:
+            _build_demo(paths.home, say)
+        except KeyboardInterrupt:
+            _interrupted()
         return
 
     try:
@@ -1297,11 +1310,15 @@ def index_build(
         _merge_rebuilt_chunks(paths, say, workers)
         _fail(exc)
         return
+    except KeyboardInterrupt:
+        _interrupted()
     try:
         manifest = finalize(paths, say, substructure=with_substructure, workers=workers)
     except (PubChemFinderError, OSError) as exc:
         _fail(exc)
         return
+    except KeyboardInterrupt:  # e.g. during the pattern phase
+        _interrupted()
     extra = " with substructure search" if manifest.substructure else ""
     typer.echo(
         f"Index ready: {manifest.n_compounds:,} compounds from "

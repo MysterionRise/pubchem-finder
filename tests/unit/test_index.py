@@ -1609,3 +1609,114 @@ def test_metadata_reads_again_when_a_file_changes_under_it(built_home, monkeypat
     failures.extend(duckdb.IOException("Invalid data") for _ in range(3))
     with pytest.raises(duckdb.IOException):
         index.metadata([2244])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX per-thread signal masks")
+def test_interrupt_during_pattern_chunk_leaves_no_completed_chunk(
+    tmp_path, sample_sdfs, monkeypatch
+):
+    """A Ctrl+C that RDKit's matcher would swallow must not mark a chunk done."""
+    import signal
+    import threading
+
+    from pubchem_finder.index.builder import build_pattern_chunk
+
+    paths = IndexPaths(tmp_path / "home")
+    build_chunks(paths, sources(sample_sdfs[1:2]), workers=1)
+    name = CHUNK_NAMES[1]
+
+    def swallowing_fingerprinter(records, path, *args, **kwargs):
+        # Stands in for RDKit's matcher: it swaps in a handler that ignores SIGINT.
+        signal.signal(signal.SIGINT, lambda signum, frame: None)
+        for _ in records:
+            pass
+        tb.open_file(path, "w").close()
+        # Aim at this thread, which blocks SIGINT. A process-directed kill can land
+        # on a native library thread (pyarrow, duckdb) that does not block it, and
+        # then the signal never reaches this thread's pending set.
+        signal.pthread_kill(threading.get_ident(), signal.SIGINT)
+
+    monkeypatch.setattr(builder_mod, "create_db_file", swallowing_fingerprinter)
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            build_pattern_chunk(str(paths.home), name)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert not paths.pattern_stats(name).exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGINT delivery")
+def test_ctrl_c_in_the_cli_pattern_phase_exits_130_and_marks_no_chunk_done(tmp_path):
+    """Slow: a real SIGINT to `index build --with-substructure` while RDKit is
+    fingerprinting a chunk. The run exits 130 with one line and no traceback, and
+    no pattern chunk is marked done; a second run then completes."""
+    import io
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    from rdkit import Chem
+
+    from tests.conftest import CHUNK_NAMES, _good_block
+
+    # One molecule, 20,000 times: the pattern phase then takes seconds, not milliseconds.
+    template = io.StringIO()
+    writer = Chem.SDWriter(template)
+    writer.write(_good_block("@CID@", "CC(=O)Oc1ccccc1C(=O)O", "aspirin", "new"))
+    writer.close()
+    records = template.getvalue()
+    sdf = tmp_path / f"{CHUNK_NAMES[0]}.sdf"
+    sdf.write_text(
+        "".join(records.replace("@CID@", str(cid)) for cid in range(1, 20_001)),
+        encoding="utf-8",
+    )
+    home = tmp_path / "home"
+    paths = IndexPaths(home)
+    name = CHUNK_NAMES[0]
+    base = [
+        sys.executable,
+        "-m",
+        "pubchem_finder",
+        "index",
+        "build",
+        "--home",
+        str(home),
+    ]
+    base += ["--workers", "1"]
+
+    built = subprocess.run(
+        [*base, "--sdf", str(sdf)], capture_output=True, text=True, timeout=300
+    )
+    assert built.returncode == 0, built.stderr
+
+    proc = subprocess.Popen(
+        [*base, "--with-substructure"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    # The pattern phase starts writing its file in pattern/; wait for that.
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline and proc.poll() is None:
+        if any(paths.pattern_chunks.glob("*.h5.tmp")):
+            break
+        time.sleep(0.05)
+    assert proc.poll() is None, "the build ended before its pattern phase began"
+    proc.send_signal(signal.SIGINT)
+    _, stderr = proc.communicate(timeout=240)
+
+    assert proc.returncode == 130, stderr
+    assert "Traceback" not in stderr
+    lines = [line for line in stderr.splitlines() if "interrupted" in line]
+    assert len(lines) == 1, stderr
+    assert not paths.pattern_stats(name).exists()
+    assert not paths.pattern_h5(name).exists()
+    assert not paths.manifest.exists() or not paths.load_manifest().substructure
+
+    rerun = subprocess.run(
+        [*base, "--with-substructure"], capture_output=True, text=True, timeout=300
+    )
+    assert rerun.returncode == 0, rerun.stderr
+    assert paths.pattern_stats(name).exists()

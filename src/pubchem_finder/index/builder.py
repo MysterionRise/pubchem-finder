@@ -16,6 +16,7 @@ import multiprocessing
 import os
 import re
 import shutil
+import signal
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -23,7 +24,6 @@ from concurrent.futures import (
     FIRST_COMPLETED,
     Future,
     ProcessPoolExecutor,
-    as_completed,
     wait,
 )
 from dataclasses import dataclass, field, replace
@@ -87,6 +87,8 @@ ID_CHECK_BATCH = 2_000
 # Records to compare with RDKit before the build says that it is doing so.
 ID_CHECK_ANNOUNCE = 20_000
 POPCNT_BLOCK = 1 << 22  # rows of popcount read at a time when sorting
+# Seconds a wait for pattern chunks lasts before Ctrl+C is looked for (see below).
+_SIGNAL_POLL = 0.2
 
 EventFn = Callable[[str], None]
 
@@ -260,8 +262,34 @@ def build_pattern_chunk(home: str, name: str) -> PatternChunkStats:
     Pattern-fingerprint one built chunk from the SMILES in ``<chunk>.parquet``
     into ``pattern/<chunk>.h5``, writing ``pattern/<chunk>.json`` last.
 
+    SIGINT is blocked in the calling thread while the chunk is built: RDKit's
+    substructure matcher installs its own SIGINT handler and would swallow a
+    Ctrl+C. A signal that arrived meanwhile raises KeyboardInterrupt before the
+    chunk is marked done. Pool workers block SIGINT for their whole life (see
+    :func:`_block_sigint`), so the parent, not the worker, stops on Ctrl+C.
+
     Runs in worker processes, so it takes and returns plain picklable values.
     """
+    if not hasattr(signal, "pthread_sigmask"):  # Windows: no per-thread mask
+        return _build_pattern_chunk(home, name)
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        return _build_pattern_chunk(home, name)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
+
+def _block_sigint() -> None:
+    """Pool initializer: the worker never takes SIGINT, so RDKit cannot swallow it.
+
+    Threads a worker starts later inherit the mask, so no thread of it handles
+    the signal either.
+    """
+    if hasattr(signal, "pthread_sigmask"):
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+
+
+def _build_pattern_chunk(home: str, name: str) -> PatternChunkStats:
     rdBase.DisableLog("rdApp.*")
     paths = IndexPaths(Path(home))
     paths.pattern_chunks.mkdir(parents=True, exist_ok=True)
@@ -289,6 +317,8 @@ def build_pattern_chunk(home: str, name: str) -> PatternChunkStats:
         create_db_file(
             records, str(h5_tmp), "rdkit", PATTERN_FP_TYPE, {}, sort_by_popcnt=False
         )
+    _raise_if_interrupted()
+    if records is not None:
         os.replace(h5_tmp, paths.pattern_h5(name))
     stats = PatternChunkStats(
         name=name,
@@ -300,6 +330,12 @@ def build_pattern_chunk(home: str, name: str) -> PatternChunkStats:
     )
     write_json_atomic(paths.pattern_stats(name), stats)
     return stats
+
+
+def _raise_if_interrupted() -> None:
+    """Raise KeyboardInterrupt if SIGINT arrived while it was blocked."""
+    if hasattr(signal, "sigpending") and signal.SIGINT in signal.sigpending():
+        raise KeyboardInterrupt
 
 
 def build_pattern_chunks(
@@ -324,24 +360,48 @@ def build_pattern_chunks(
             f" ({stats.n_failed:,} skipped) in {stats.seconds:.0f}s"
         )
 
-    if workers <= 1 or len(todo) <= 1:
-        for name in todo:
-            report(build_pattern_chunk(str(paths.home), name))
+    if not todo:
         return built
+    # Always in worker processes, even for one chunk or the demo: the workers
+    # block SIGINT, so RDKit's matcher never sees a Ctrl+C that is meant to stop us.
     ctx = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+    with ProcessPoolExecutor(
+        max_workers=max(1, workers), mp_context=ctx, initializer=_block_sigint
+    ) as pool:
         futures = {
             pool.submit(build_pattern_chunk, str(paths.home), name): name
             for name in todo
         }
-        for fut in as_completed(futures):
-            try:
-                report(fut.result())
-            except Exception as exc:
-                raise IndexBuildError(
-                    f"Pattern fingerprints for {futures[fut]} failed: {exc}"
-                ) from exc
+        try:
+            waiting = set(futures)
+            while waiting:
+                # A timed wait, not as_completed's untimed one: the kernel may give
+                # Ctrl+C to another thread, and this one would sleep through it
+                # until a chunk finished. A timeout lets Python run the handler.
+                finished, waiting = wait(
+                    waiting, timeout=_SIGNAL_POLL, return_when=FIRST_COMPLETED
+                )
+                for fut in finished:
+                    try:
+                        report(fut.result())
+                    except Exception as exc:
+                        raise IndexBuildError(
+                            f"Pattern fingerprints for {futures[fut]} failed: {exc}"
+                        ) from exc
+        except BaseException:
+            _stop_pool(pool)
+            raise
     return built
+
+
+def _stop_pool(pool: ProcessPoolExecutor) -> None:
+    """End a pool at once after Ctrl+C or a failure: drop the queued chunks and
+    terminate the running workers, instead of waiting for their chunks to finish."""
+    # shutdown() drops pool._processes, so take the workers first.
+    procs = list((pool._processes or {}).values())
+    pool.shutdown(wait=False, cancel_futures=True)
+    for proc in procs:
+        proc.terminate()
 
 
 def _peek(it: Iterator[tuple[Chem.Mol, int]]) -> Iterator[tuple[Chem.Mol, int]] | None:
