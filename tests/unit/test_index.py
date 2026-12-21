@@ -1609,3 +1609,33 @@ def test_metadata_reads_again_when_a_file_changes_under_it(built_home, monkeypat
     failures.extend(duckdb.IOException("Invalid data") for _ in range(3))
     with pytest.raises(duckdb.IOException):
         index.metadata([2244])
+
+
+def test_interrupt_during_pattern_chunk_leaves_no_completed_chunk(
+    tmp_path, sample_sdfs, monkeypatch
+):
+    """A Ctrl+C that RDKit's matcher would swallow must not mark a chunk done."""
+    import signal
+
+    from pubchem_finder.index.builder import build_pattern_chunk
+
+    paths = IndexPaths(tmp_path / "home")
+    build_chunks(paths, sources(sample_sdfs[1:2]), workers=1)
+    name = CHUNK_NAMES[1]
+
+    def swallowing_fingerprinter(records, path, *args, **kwargs):
+        # Stands in for RDKit's matcher: it swaps in a handler that ignores SIGINT.
+        signal.signal(signal.SIGINT, lambda signum, frame: None)
+        for _ in records:
+            pass
+        tb.open_file(path, "w").close()
+        os.kill(os.getpid(), signal.SIGINT)
+
+    monkeypatch.setattr(builder_mod, "create_db_file", swallowing_fingerprinter)
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            build_pattern_chunk(str(paths.home), name)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert not paths.pattern_stats(name).exists()
