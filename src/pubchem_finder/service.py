@@ -7,14 +7,16 @@ those into their own output and error formats.
 
 import logging
 import sqlite3
+import sys
 import threading
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import rdkit
 from rdkit import Chem, DataStructs, rdBase
+from rdkit.Chem import rdMolDescriptors
 
-from . import drawing, hints, medchem
+from . import hints, medchem
 from .chemistry import MoleculeStandardizer, calculate_properties, is_druglike
 from .config import (
     cache_enabled,
@@ -24,10 +26,17 @@ from .config import (
     resolve_home,
 )
 from .core.exceptions import MoleculeValidationError, PubChemFinderError
-from .core.limits import check_atoms, check_length
+from .core.limits import (
+    check_atoms,
+    check_length,
+    check_one_structure,
+    check_smiles_atoms,
+)
+from .core.smiles import parse_user_smiles
 from .data import parsers
 from .data.cache import CacheStats, ResponseCache
 from .data.pug_rest import (
+    MAX_SEARCH_RECORDS,
     XREF_TYPES,
     AnnotationHeading,
     AnnotationNotFound,
@@ -66,6 +75,9 @@ from .models import (
     Synonyms,
 )
 
+if TYPE_CHECKING:
+    from . import drawing
+
 logger = logging.getLogger(__name__)
 
 # RDKit writes parse warnings to stderr; keep server output quiet.
@@ -81,45 +93,68 @@ _STANDARDIZER = MoleculeStandardizer()
 QueryType = Literal["smiles", "smarts"]
 
 _client_lock = threading.Lock()
-_client: PubChemClient | None = None
+_clients: dict[Path, PubChemClient] = {}
 _indexes: dict[Path, LocalIndex] = {}
 
 
-def get_client() -> PubChemClient:
-    """Process-wide PubChem client, created on first use, with the on-disk
-    response cache unless ``PUBCHEM_FINDER_CACHE=0``."""
-    global _client
+def get_client(home: Path | str | None = None) -> PubChemClient:
+    """PubChem client for the data directory ``home`` (default: the resolved data
+    directory), created on first use, with the on-disk response cache unless
+    ``PUBCHEM_FINDER_CACHE=0``.
+
+    One client per data directory, so ``--home`` also moves the response cache.
+    Each client paces its own requests (PubChem allows 5 a second), so one process
+    that works in several data directories can send that many per client; the CLI
+    and the MCP server use one directory and so one client.
+    """
+    key = resolve_home(home)
     with _client_lock:
-        if _client is None:
+        client = _clients.get(key)
+        if client is None:
             cache = None
             if cache_enabled():
                 try:
-                    cache = ResponseCache(cache_path(), max_bytes=cache_max_bytes())
+                    cache = ResponseCache(cache_path(key), max_bytes=cache_max_bytes())
                 except (OSError, sqlite3.Error) as exc:
                     logger.warning("PubChem response cache disabled: %s", exc)
-            _client = PubChemClient(cache=cache)
-        return _client
+            client = PubChemClient(cache=cache)
+            _clients[key] = client
+        return client
 
 
 def parse_smiles(smiles: str) -> Chem.Mol:
     """Parse SMILES or raise ``MoleculeValidationError``, also for oversized input
     (see :mod:`pubchem_finder.core.limits`)."""
     check_length(smiles.strip())
-    mol: Chem.Mol | None = (
-        Chem.MolFromSmiles(smiles.strip()) if smiles.strip() else None
-    )
+    check_one_structure(smiles.strip())
+    check_smiles_atoms(smiles.strip())
+    mol: Chem.Mol | None = parse_user_smiles(smiles.strip()) if smiles.strip() else None
     if mol is None:
         raise MoleculeValidationError(f"Invalid SMILES: {smiles!r}")
     return check_atoms(mol)
 
 
+def _smiles_query(mol: Chem.Mol) -> Chem.Mol:
+    """Read a SMILES query as a query molecule, as SMARTS mode does: an open valence
+    (such as the ``+`` in ``[N+](=O)[O-]``) is not a radical to match, and ``*``
+    matches any atom. Without this, such a query matches nothing."""
+    for atom in mol.GetAtoms():
+        if atom.GetNumRadicalElectrons():
+            atom.SetNumRadicalElectrons(0)
+            atom.SetNoImplicit(True)
+    params = Chem.AdjustQueryParameters.NoAdjustments()
+    params.makeDummiesQueries = True  # type: ignore[assignment]
+    return Chem.AdjustQueryProperties(mol, params)
+
+
 def parse_query(query: str, query_type: QueryType = "smiles") -> Chem.Mol:
     """Parse a substructure query given as SMILES or SMARTS."""
     if query_type == "smiles":
-        return parse_smiles(query)
+        return _smiles_query(parse_smiles(query))
     if query_type != "smarts":
         raise PubChemFinderError(f"Unknown query_type {query_type!r}")
     check_length(query.strip(), "SMARTS")
+    check_one_structure(query.strip(), "SMARTS")
     mol: Chem.Mol | None = Chem.MolFromSmarts(query.strip()) if query.strip() else None
     if mol is None:
         raise MoleculeValidationError(f"Invalid SMARTS: {query!r}")
@@ -130,9 +165,11 @@ def parse_query(query: str, query_type: QueryType = "smiles") -> Chem.Mol:
     return mol
 
 
-def lookup(query: str, by: Namespace = "name", limit: int = 5) -> LookupResult:
+def lookup(
+    query: str, by: Namespace = "name", limit: int = 5, home: Path | str | None = None
+) -> LookupResult:
     """Look compounds up in PubChem."""
-    compounds = get_client().lookup(query, by=by, limit=limit)
+    compounds = get_client(home).lookup(query, by=by, limit=limit)
     return LookupResult(query=query, by=by, compounds=compounds)
 
 
@@ -144,6 +181,7 @@ def properties(smiles: str) -> Properties:
         {
             "input_smiles": smiles,
             "canonical_smiles": Chem.MolToSmiles(mol),
+            "molecular_formula": rdMolDescriptors.CalcMolFormula(mol),
             "lipinski_ok": is_druglike(mol),
             **props,
         }
@@ -196,17 +234,31 @@ def get_index(home: Path | str | None = None) -> LocalIndex:
         return _indexes[path]
 
 
-DEMO_NOTE = (
-    "Searched the built-in demo set of {n:,} FDA-approved drugs, not PubChem. "
+DEMO_NOTE = "Searched the built-in demo set of {n:,} FDA-approved drugs, not PubChem."
+DEMO_HINT = (
     "pubchem_similarity_search and pubchem_substructure_search (`{live}` in a "
     "terminal) search all of PubChem live. No local index is built yet. {build}"
 )
 
 
+# Counts read off a cut list were reported as totals ("17 hits in 4 series" where
+# 44 compounds in 17 series reach the threshold, issue #191).
+MAX_TOP_K = 1000
+CUT_NOTE = (
+    "More compounds reach the threshold than the {n} returned: the hits, and any "
+    "scaffold groups, are the best {n} and their counts are not totals. {more}"
+)
+CUT_MORE = f"Ask for more (up to {MAX_TOP_K}) to see the rest."
+CUT_MOST = (
+    f"{MAX_TOP_K} is the most one search returns: raise the threshold for a list "
+    "that is complete."
+)
+
+
 def _search_index(
     home: Path | str | None, live: str = "pubchem similarity SMILES"
-) -> tuple[LocalIndex, str, str | None]:
-    """The index a local search uses, its scope and the note for the results.
+) -> tuple[LocalIndex, str, str | None, str | None]:
+    """The index a local search uses, its scope, caveat and actionable hint.
     ``live`` is the command that runs the same search over all of PubChem.
 
     The local index once one is built. Until then the built-in demo index (built
@@ -215,14 +267,14 @@ def _search_index(
     """
     index = get_index(home)
     if not demo_enabled() or index.paths.load_manifest() is not None:
-        return index, "index", None
+        return index, "index", None, None
     demo_index = get_index(demo.ensure_built(index.paths.home))
-    note = DEMO_NOTE.format(
-        n=demo_index.manifest.n_compounds,
+    note = DEMO_NOTE.format(n=demo_index.manifest.n_compounds)
+    hint = DEMO_HINT.format(
         live=hints.command(live),
         build=hints.build_index(index.paths.home),
     )
-    return demo_index, "demo", note
+    return demo_index, "demo", note, hint
 
 
 _UNMERGED_EFFECT = {
@@ -285,25 +337,28 @@ def similarity_search(
     """Most similar compounds in the local index."""
     if not 0.0 < threshold <= 1.0:
         raise PubChemFinderError("threshold must be in (0, 1]")
-    if not 1 <= top_k <= 1000:
-        raise PubChemFinderError("top_k must be between 1 and 1000")
+    if not 1 <= top_k <= MAX_TOP_K:
+        raise PubChemFinderError(f"top_k must be between 1 and {MAX_TOP_K}")
     if metric not in ("tanimoto", "dice", "cosine"):
         raise PubChemFinderError(f"Unknown metric {metric!r}")
     mol = parse_smiles(smiles)
-    index, scope, note = _search_index(home)
+    index, scope, note, hint = _search_index(home)
     # The hits are looked up, and judged, against the merge that gave them: a
     # build can finish between the two steps.
-    pairs, merged = index.search_merged(
-        mol, threshold=threshold, top_k=top_k, metric=metric
-    )
+    found = index.search_merged(mol, threshold=threshold, top_k=top_k, metric=metric)
+    merged = found.merged
     manifest = merged.manifest
-    meta = index.metadata([cid for cid, _ in pairs], merged)
+    meta = index.metadata([cid for cid, _ in found.pairs], merged)
     hits = [
         SimilarityHit.model_validate(
             {**meta.get(cid, {}), "cid": cid, "similarity": sim}
         )
-        for cid, sim in pairs
+        for cid, sim in found.pairs
     ]
+    notes = [note] if note else []
+    if found.truncated:
+        more = CUT_MORE if top_k < MAX_TOP_K else CUT_MOST
+        notes.append(CUT_NOTE.format(n=len(hits), more=more))
     return SimilarityResults(
         query_smiles=smiles,
         threshold=threshold,
@@ -311,7 +366,9 @@ def similarity_search(
         fingerprint=manifest.fingerprint,
         n_indexed=manifest.n_compounds,
         search_scope=scope,
-        note=note,
+        truncated=found.truncated,
+        note=" ".join(notes) or None,
+        hint=hint,
         hits=hits,
         scaffolds=medchem.group_by_scaffold(hits) if group_by_scaffold else None,
         warning=_unmerged_warning(index, merged, "similarity"),
@@ -331,7 +388,7 @@ def substructure_search(
     if max_candidates < 1:
         raise PubChemFinderError("max_candidates must be at least 1")
     mol = parse_query(query, query_type)
-    index, scope, note = _search_index(home, live="pubchem substructure SMILES")
+    index, scope, note, hint = _search_index(home, live="pubchem substructure SMILES")
     found = index.substructure(mol, max_hits=max_hits, max_candidates=max_candidates)
     sub = found.merged.manifest.substructure
     warnings = [_unmerged_warning(index, found.merged, "substructure")]
@@ -349,6 +406,7 @@ def substructure_search(
         n_indexed=sub.n_compounds if sub is not None else 0,
         search_scope=scope,
         note=note,
+        hint=hint,
         n_candidates=found.n_candidates,
         n_checked=found.n_checked,
         exhaustive=found.exhaustive,
@@ -378,7 +436,12 @@ def index_status(home: Path | str | None = None) -> IndexStatus:
             chunks_built=len(built),
             search_scope="demo" if demo_compounds else "none",
             demo_compounds=demo_compounds,
-            hint=hints.build_index(paths.home) + until_then,
+            hint=(
+                hints.finish_build(len(built))
+                if built
+                else hints.build_index(paths.home)
+            )
+            + until_then,
         )
     sub = manifest.substructure if paths.pattern_fingerprints.exists() else None
     hint_parts = [
@@ -433,11 +496,51 @@ SIMILARITY_NOTE = (
     "is computed here on ECFP4 (Morgan radius 2, 1024 bits, the local index default), "
     "so it is comparable with similarity_search; hits are sorted by it."
 )
+SIMILARITY_CANDIDATES = MAX_SEARCH_RECORDS
+SIMILARITY_RANKED_NOTE = (
+    " Ranked {n} PubChem candidates by ECFP4 and kept the top {max_records}."
+)
+SIMILARITY_CAP_NOTE = (
+    " PubChem returned the cap of {cap} candidates, so closer analogues may exist "
+    "beyond them: try a higher threshold."
+)
 SUBSTRUCTURE_NOTE = (
     "Every hit contains the query as a substructure. PubChem returns at most max_records "
     "hits; they are sorted by ecfp4_similarity to the query, so close analogues come first."
 )
-IDENTITY_NOTE = "Compounds PubChem considers identical to the query under identity_type={identity_type}."
+SUBSTRUCTURE_LABELS_NOTE = (
+    "Every hit contains the query as a substructure, with the stereo and isotope labels "
+    "in the query matched as drawn. PubChem returns at most max_records "
+    "hits; they are sorted by ecfp4_similarity to the query, so close analogues come first."
+)
+
+
+def _label_options(mol: Chem.Mol) -> dict[str, str]:
+    """PubChem substructure options for the stereo and isotope labels ``mol`` carries.
+
+    PubChem ignores both unless asked, so only the labels present are sent.
+    """
+    options: dict[str, str] = {}
+    chiral = any(
+        atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
+        for atom in mol.GetAtoms()
+    )
+    double_bond = any(
+        bond.GetStereo() != Chem.BondStereo.STEREONONE for bond in mol.GetBonds()
+    )
+    if chiral or double_bond:
+        options["Stereo"] = "exact"
+    if any(atom.GetIsotope() for atom in mol.GetAtoms()):
+        options["MatchIsotopes"] = "true"
+    return options
+
+
+IDENTITY_NOTE = (
+    "Compounds PubChem considers identical to the query under identity_type={identity_type}. "
+    "Isotope-labelled hits can score below 1 in the ECFP4 column: the fingerprint tells "
+    "isotopes apart, while this identity rule treats them as equal. Stereoisomers score 1, "
+    "because the fingerprint ignores stereo."
+)
 
 
 def _rank(query: Chem.Mol, records: list[CompoundRecord]) -> list[RemoteHit]:
@@ -470,66 +573,96 @@ def _rank(query: Chem.Mol, records: list[CompoundRecord]) -> list[RemoteHit]:
 
 
 def pubchem_similarity_search(
-    smiles: str, threshold: int = 90, max_records: int = 25
+    smiles: str,
+    threshold: int = 90,
+    max_records: int = 25,
+    home: Path | str | None = None,
 ) -> RemoteSearchResults:
-    """Similar compounds across all of PubChem (PubChem's fast 2D similarity search)."""
+    """Similar compounds across all of PubChem, the closest ``max_records`` by ECFP4.
+
+    PubChem picks its candidates by its own fingerprint and lists them in its own
+    order, so up to ``SIMILARITY_CANDIDATES`` are fetched and ranked before the cut.
+    """
+    if not 1 <= max_records <= MAX_SEARCH_RECORDS:
+        raise BadQuery(f"max_records must be between 1 and {MAX_SEARCH_RECORDS}")
     mol = parse_smiles(smiles)
-    records = get_client().similarity_search(
-        smiles, threshold=threshold, max_records=max_records
+    candidates = SIMILARITY_CANDIDATES
+    records = get_client(home).similarity_search(
+        smiles, threshold=threshold, max_records=candidates
     )
+    capped = len(records) >= candidates
+    note = SIMILARITY_NOTE.format(threshold=threshold) + SIMILARITY_RANKED_NOTE.format(
+        n=len(records), max_records=max_records
+    )
+    if capped:
+        note += SIMILARITY_CAP_NOTE.format(cap=candidates)
     return RemoteSearchResults(
         query_smiles=smiles,
         search="similarity",
         threshold=threshold,
         max_records=max_records,
-        truncated=len(records) >= max_records,
-        hits=_rank(mol, records),
-        note=SIMILARITY_NOTE.format(threshold=threshold),
+        truncated=capped,
+        hits=_rank(mol, records)[:max_records],
+        note=note,
     )
 
 
 def pubchem_substructure_search(
-    smiles: str, max_records: int = 25
+    smiles: str, max_records: int = 25, home: Path | str | None = None
 ) -> RemoteSearchResults:
     """Compounds across all of PubChem that contain ``smiles``."""
     mol = parse_smiles(smiles)
-    records = get_client().substructure_search(smiles, max_records=max_records)
+    options = _label_options(mol)
+    records = get_client(home).substructure_search(
+        smiles, max_records=max_records, **options
+    )
     return RemoteSearchResults(
         query_smiles=smiles,
         search="substructure",
         max_records=max_records,
         truncated=len(records) >= max_records,
         hits=_rank(mol, records),
-        note=SUBSTRUCTURE_NOTE,
+        note=SUBSTRUCTURE_LABELS_NOTE if options else SUBSTRUCTURE_NOTE,
     )
 
 
 def pubchem_exact_match(
-    smiles: str, identity_type: IdentityType = "same_stereo_isotope"
+    smiles: str,
+    identity_type: IdentityType = "same_stereo_isotope",
+    max_records: int = 25,
+    home: Path | str | None = None,
 ) -> RemoteSearchResults:
     """PubChem compounds identical to ``smiles``."""
+    if not 1 <= max_records <= MAX_SEARCH_RECORDS:
+        raise BadQuery(f"max_records must be between 1 and {MAX_SEARCH_RECORDS}")
     mol = parse_smiles(smiles)
-    max_records = 25
-    records = get_client().exact_match(
-        smiles, identity_type=identity_type, max_records=max_records
+    records = get_client(home).exact_match(
+        smiles, identity_type=identity_type, max_records=None
     )
     return RemoteSearchResults(
         query_smiles=smiles,
         search="identity",
         max_records=max_records,
-        truncated=len(records) >= max_records,
-        hits=_rank(mol, records),
+        truncated=len(records) > max_records,
+        hits=_rank(mol, records[:max_records]),
         note=IDENTITY_NOTE.format(identity_type=identity_type),
     )
 
 
-def pubchem_synonyms(cid: int, limit: int = 25) -> Synonyms:
+def pubchem_synonyms(
+    cid: int, limit: int = 25, home: Path | str | None = None
+) -> Synonyms:
     """Names, CAS numbers and other identifiers PubChem lists for a CID."""
     if not 1 <= limit <= 500:
         raise BadQuery("limit must be between 1 and 500")
-    payload = get_client().compound_json(cid, "synonyms")
     try:
+        payload = get_client(home).compound_json(
+            cid, "synonyms", check=parsers.parse_synonyms
+        )
         names = parsers.parse_synonyms(payload)
+    except CompoundNotFound:
+        _require_compound(cid, home)
+        names = []
     except parsers.PayloadError as exc:
         raise PubChemError(f"Unexpected synonyms response: {exc}") from exc
     return Synonyms(
@@ -546,18 +679,24 @@ _XREF_PATENTS = ("PatentID",)
 _XREF_OTHERS = tuple(t for t in XREF_TYPES if t not in _XREF_PATENTS)
 
 
-def _require_compound(cid: int) -> None:
+def _require_compound(cid: int, home: Path | str | None = None) -> None:
     """Raise ``CompoundNotFound`` unless PubChem has ``cid``.
 
     PubChem answers "no such compound" and "a compound without this data" with the
     same 404, so an empty result is checked once; the answer is cached.
     """
-    get_client().lookup(str(cid), by="cid", limit=1)
+    get_client(home).lookup(str(cid), by="cid", limit=1)
 
 
-def _xrefs(cid: int, types: tuple[str, ...]) -> dict[str, list[str]]:
+def _xrefs(
+    cid: int, types: tuple[str, ...], home: Path | str | None = None
+) -> dict[str, list[str]]:
     try:
-        payload = get_client().compound_json(cid, "xrefs/" + ",".join(types))
+        payload = get_client(home).compound_json(
+            cid,
+            "xrefs/" + ",".join(types),
+            check=lambda p: parsers.parse_xrefs(p, types),
+        )
         return parsers.parse_xrefs(payload, types)
     except CompoundNotFound:  # PubChem's answer when a compound has none of these
         return {t: [] for t in types}
@@ -565,7 +704,9 @@ def _xrefs(cid: int, types: tuple[str, ...]) -> dict[str, list[str]]:
         raise PubChemError(f"Unexpected xrefs response: {exc}") from exc
 
 
-def pubchem_xrefs(cid: int, sample: int = 10) -> CrossRefs:
+def pubchem_xrefs(
+    cid: int, sample: int = 10, home: Path | str | None = None
+) -> CrossRefs:
     """Registry IDs, PubMed articles and patents linked to a CID.
 
     When only the patent request fails (PubChem runs out of time, is busy, or its
@@ -574,11 +715,11 @@ def pubchem_xrefs(cid: int, sample: int = 10) -> CrossRefs:
     """
     if not 1 <= sample <= 100:
         raise BadQuery("sample must be between 1 and 100")
-    refs = _xrefs(cid, _XREF_OTHERS)
+    refs = _xrefs(cid, _XREF_OTHERS, home)
     unavailable: list[str] = []
     note: str | None = None
     try:
-        refs |= _xrefs(cid, _XREF_PATENTS)
+        refs |= _xrefs(cid, _XREF_PATENTS, home)
     except BadQuery:
         raise
     except PubChemError as exc:
@@ -586,7 +727,7 @@ def pubchem_xrefs(cid: int, sample: int = 10) -> CrossRefs:
         unavailable = list(_XREF_PATENTS)
         note = _patents_note(exc)
     if not any(refs.values()):
-        _require_compound(cid)
+        _require_compound(cid, home)
     return CrossRefs(
         cid=cid,
         counts={t: len(v) for t, v in refs.items()},
@@ -612,22 +753,26 @@ def _patents_note(exc: PubChemError) -> str:
     return f"The patent list could not be read ({exc}); ask again later. {rest}"
 
 
-def pubchem_description(cid: int) -> Description:
+def pubchem_description(cid: int, home: Path | str | None = None) -> Description:
     """Short curated descriptions of a compound, with their sources."""
-    payload = get_client().compound_json(cid, "description")
     try:
+        payload = get_client(home).compound_json(
+            cid, "description", check=parsers.parse_descriptions
+        )
         title, texts = parsers.parse_descriptions(payload)
     except parsers.PayloadError as exc:
         raise PubChemError(f"Unexpected description response: {exc}") from exc
     return Description(cid=cid, title=title, descriptions=texts)
 
 
-def pubchem_bioactivity(cid: int) -> BioactivitySummary:
+def pubchem_bioactivity(cid: int, home: Path | str | None = None) -> BioactivitySummary:
     """Summary of PubChem BioAssay results for a CID."""
     try:
-        payload = get_client().compound_json(cid, "assaysummary")
+        payload = get_client(home).compound_json(
+            cid, "assaysummary", check=lambda p: parsers.summarize_assays(p, cid)
+        )
     except CompoundNotFound:
-        _require_compound(cid)  # untested, or not a compound at all?
+        _require_compound(cid, home)  # untested, or not a compound at all?
         return BioactivitySummary(
             cid=cid,
             tested=False,
@@ -636,6 +781,8 @@ def pubchem_bioactivity(cid: int) -> BioactivitySummary:
             top_targets=[],
             most_potent=[],
         )
+    except parsers.PayloadError as exc:
+        raise PubChemError(f"Unexpected assay summary response: {exc}") from exc
     try:
         return parsers.summarize_assays(payload, cid)
     except parsers.PayloadError as exc:
@@ -643,17 +790,22 @@ def pubchem_bioactivity(cid: int) -> BioactivitySummary:
 
 
 def pubchem_annotations(
-    cid: int, heading: AnnotationHeading, max_chars: int = 6000
+    cid: int,
+    heading: AnnotationHeading,
+    max_chars: int = 6000,
+    home: Path | str | None = None,
 ) -> AnnotationSection:
     """Curated annotations from one section of a compound's PubChem page."""
     if not 500 <= max_chars <= 30000:
         raise BadQuery("max_chars must be between 500 and 30000")
-    client = get_client()
+    client = get_client(home)
     try:
-        payload = client.view_data(cid, heading)
+        payload = client.view_data(cid, heading, check=parsers.parse_annotations)
     except (CompoundNotFound, BadQuery) as exc:
         try:
-            available = parsers.parse_headings(client.view_index(cid))
+            available = parsers.parse_headings(
+                client.view_index(cid, check=parsers.parse_headings)
+            )
         except (CompoundNotFound, parsers.PayloadError):
             raise CompoundNotFound(f"No PubChem compound page for CID {cid}") from exc
         shown = ", ".join(available[:40])
@@ -661,8 +813,11 @@ def pubchem_annotations(
             f"CID {cid} has no '{heading}' section. Sections on its page include: {shown}",
             available,
         ) from exc
+    except parsers.PayloadError as exc:
+        raise PubChemError(f"Unexpected PUG View response: {exc}") from exc
     try:
         title, annotations = parsers.parse_annotations(payload)
+        unread = parsers.unread_entries(payload)
     except parsers.PayloadError as exc:
         raise PubChemError(f"Unexpected PUG View response: {exc}") from exc
     kept, truncated = parsers.trim_annotations(annotations, max_chars)
@@ -675,6 +830,7 @@ def pubchem_annotations(
         n_total=len(annotations),
         truncated=truncated,
         sources=sources,
+        unread=unread,
     )
 
 
@@ -705,13 +861,23 @@ def medchem_profile(smiles: str) -> MedchemProfile:
 def draw(
     smiles: list[str],
     legends: list[str] | None = None,
-    highlight: drawing.Highlight = "none",
+    highlight: "drawing.Highlight" = "none",
     smarts: str | None = None,
     reference: str | None = None,
     size: int = 300,
     per_row: int = 4,
 ) -> bytes:
     """PNG grid of molecules; see :func:`pubchem_finder.drawing.draw_grid`."""
+    try:
+        from . import drawing
+    except ImportError as exc:
+        hint = (
+            " On Debian/Ubuntu, run: apt-get install libxrender1 libxext6 libexpat1"
+            if sys.platform == "linux"
+            else ""
+        )
+        raise PubChemFinderError(f"RDKit drawing is unavailable: {exc}.{hint}") from exc
+
     return drawing.draw_grid(
         smiles,
         legends=legends,

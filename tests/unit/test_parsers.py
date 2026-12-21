@@ -1,5 +1,9 @@
 """Tests for the pure PubChem payload parsers."""
 
+import gzip
+import json
+from pathlib import Path
+
 import pytest
 
 from pubchem_finder.data import parsers
@@ -62,7 +66,7 @@ def test_summarize_assays():
     summary = parsers.summarize_assays(fx.ASSAY_SUMMARY, cid=2244)
     assert summary.tested is True
     assert summary.n_assays == 6  # the row with a non-numeric AID is ignored
-    assert summary.outcomes == {"Active": 5, "Inactive": 1, "Inconclusive": 1}
+    assert summary.outcomes == {"Active": 4, "Inactive": 1, "Inconclusive": 1}
     top = summary.top_targets[0]
     assert (top.target_accession, top.target_gene_id, top.active_assays) == (
         "P23219",
@@ -278,6 +282,99 @@ def test_parse_annotations_numbers_and_units():
     assert annotations[0].source == "HSDB"
 
 
+def test_unread_entries_names_external_tables():
+    # Shaped like CID 23665637's "Drug and Medication Information" section,
+    # where PubChem serves its three entries as external tables.
+    payload = {
+        "Record": {
+            "RecordTitle": "Example",
+            "Section": [
+                {
+                    "TOCHeading": "Drug and Medication Information",
+                    "Section": [
+                        {
+                            "TOCHeading": "Clinical Trials",
+                            "Information": [
+                                {
+                                    "Name": "ClinicalTrials.gov",
+                                    "Value": {
+                                        "ExternalTableName": "clinicaltrials",
+                                        "ExternalTableNumRows": 12,
+                                    },
+                                },
+                                {
+                                    "Name": "EU Clinical Trials Register",
+                                    "Value": {
+                                        "ExternalTableName": "eu-ctr",
+                                        "ExternalTableNumRows": 3,
+                                    },
+                                },
+                            ],
+                        },
+                        {
+                            "TOCHeading": "Drug Information",
+                            "Information": [
+                                {
+                                    "Name": "EMA Drug Information",
+                                    "Value": {"ExternalTableName": "ema"},
+                                },
+                                {
+                                    "Name": "Text",
+                                    "Value": {"StringWithMarkup": [{"String": "Kept"}]},
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+    }
+    assert parsers.unread_entries(payload) == [
+        "Drug and Medication Information > Clinical Trials > ClinicalTrials.gov (12 rows)",
+        "Drug and Medication Information > Clinical Trials > EU Clinical Trials Register (3 rows)",
+        "Drug and Medication Information > Drug Information > EMA Drug Information",
+    ]
+    _, annotations = parsers.parse_annotations(payload)
+    assert [a.text for a in annotations] == ["Kept"]
+
+
+def test_parse_annotations_keeps_entry_references():
+    payload = {
+        "Record": {
+            "RecordTitle": "Aspirin",
+            "Section": [
+                {
+                    "TOCHeading": "Experimental Properties",
+                    "Section": [
+                        {
+                            "TOCHeading": "Melting Point",
+                            "Information": [
+                                {
+                                    "ReferenceNumber": 3,
+                                    "Value": {"Number": [135], "Unit": "°C"},
+                                    "Reference": [
+                                        "O'Neil, M.J. (ed.). The Merck Index. 2013., p. 696",
+                                        "PMID:25632063",
+                                    ],
+                                },
+                                {"ReferenceNumber": 3, "Value": {"Number": [136]}},
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "Reference": [{"ReferenceNumber": 3, "SourceName": "HSDB"}],
+        }
+    }
+    _, annotations = parsers.parse_annotations(payload)
+    assert annotations[0].references == [
+        "O'Neil, M.J. (ed.). The Merck Index. 2013., p. 696",
+        "PMID:25632063",
+    ]
+    assert annotations[0].source == "HSDB"
+    assert annotations[1].references == []
+
+
 def test_parse_headings():
     assert parsers.parse_headings(fx.VIEW_INDEX) == [
         "Names and Identifiers",
@@ -305,3 +402,55 @@ def test_trim_annotations():
     assert truncated is True
     assert len(kept[0].text) < 1000
     assert kept[0].text.endswith("…")
+
+
+@pytest.mark.parametrize("top_n", [0, 1, 10])
+def test_outcomes_count_distinct_assays_not_target_or_substance_rows(top_n):
+    summary = parsers.summarize_assays(
+        _assays(
+            fx.assay("100", "Active", "P1", "1"),
+            fx.assay("100", "Active", "P2", "2"),
+            fx.assay("100", "active", "P3", "3"),
+            fx.assay("101", "Active", "P1", "1"),
+            fx.assay("102", "Inactive"),
+            fx.assay("102", "Inactive"),
+            fx.assay("103", ""),
+            fx.assay("103", ""),
+            fx.assay("not-an-aid", "Active"),
+        ),
+        cid=1,
+        top_n=top_n,
+    )
+    assert summary.n_assays == 4
+    assert summary.outcomes == {"Active": 2, "Inactive": 1, "Unspecified": 1}
+
+
+def test_one_assay_can_contribute_once_to_several_outcomes():
+    summary = parsers.summarize_assays(
+        _assays(
+            fx.assay("100", "Active"),
+            fx.assay("100", "Inactive"),
+            fx.assay("100", "Active"),
+            fx.assay("100", "Inactive"),
+        ),
+        cid=1,
+    )
+    assert summary.n_assays == 1
+    assert summary.outcomes == {"Active": 1, "Inactive": 1}
+
+
+def test_recorded_diazepam_outcomes_match_distinct_aid_lists():
+    fixture = (
+        Path(__file__).parents[1] / "fixtures/pubchem/diazepam-assay-outcomes.json.gz"
+    )
+    with gzip.open(fixture, "rt") as source:
+        payload = json.load(source)
+    assert len(payload["Table"]["Row"]) == 5448
+    summary = parsers.summarize_assays(payload, cid=3016)
+    assert summary.n_assays == 2686
+    assert summary.outcomes == {
+        "Unspecified": 1522,
+        "Inactive": 790,
+        "Active": 279,
+        "Inconclusive": 239,
+    }

@@ -12,6 +12,8 @@ from pathlib import Path
 
 from platformdirs import user_data_dir
 
+from .core.exceptions import PubChemFinderError
+
 HOME_ENV = "PUBCHEM_FINDER_HOME"
 INDEX_MODE_ENV = "PUBCHEM_FINDER_INDEX_MODE"
 CACHE_ENV = "PUBCHEM_FINDER_CACHE"
@@ -21,13 +23,28 @@ DEMO_ENV = "PUBCHEM_FINDER_DEMO"
 
 def resolve_home(explicit: Path | str | None = None) -> Path:
     """Return the data directory: explicit path, then ``$PUBCHEM_FINDER_HOME``,
-    then the platform default. The directory is not created."""
-    if explicit is not None:
-        return Path(explicit).expanduser().resolve()
-    env = os.environ.get(HOME_ENV)
-    if env:
-        return Path(env).expanduser().resolve()
-    return default_home()
+    then the platform default. Relative paths use the process working directory.
+    The directory is not created."""
+    if explicit is not None and not str(explicit).strip():
+        explicit = None  # an empty path would otherwise resolve to the CWD
+    value = explicit if explicit is not None else os.environ.get(HOME_ENV)
+    if not value:
+        return default_home()
+    return Path(value).expanduser().resolve()
+
+
+def relative_home_warning(value: Path | str | None) -> str | None:
+    """A diagnostic for launchers using a relative data directory, without output."""
+    if value is None or not str(value):
+        return None
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return None
+    return (
+        f"The relative data directory {str(value)!r} resolves to {path.resolve()} "
+        "against the process working directory. Use an absolute path for "
+        "--home or PUBCHEM_FINDER_HOME, especially in an MCP client."
+    )
 
 
 def default_home() -> Path:
@@ -73,3 +90,17 @@ def cache_max_bytes() -> float:
     if math.isnan(mb):
         return DEFAULT_MAX_BYTES
     return max(0, round(mb * 1_000_000))
+
+
+def data_dir_error(exc: OSError, home: Path | str | None = None) -> PubChemFinderError:
+    """A clear error for a data directory that cannot be created, naming the path
+    and, when that path is the one ``PUBCHEM_FINDER_HOME`` sets, the setting."""
+    resolved = resolve_home(home)
+    env = os.environ.get(HOME_ENV)
+    # Name the variable only when the failed directory is the one it points to,
+    # not merely because it happens to be set (an explicit --home can override it).
+    from_env = bool(env and resolved == Path(env).expanduser().resolve())
+    via = f" (from ${HOME_ENV})" if from_env else ""
+    return PubChemFinderError(
+        f"cannot create the data directory {resolved}{via}: {exc.strerror or exc}"
+    )

@@ -13,9 +13,10 @@ from pubchem_finder.data.pug_rest import (
     CompoundNotFound,
     PubChemClient,
     PubChemError,
+    PubChemTimeout,
     PubChemUnavailable,
 )
-from tests.conftest import CAFFEINE_ROW, fault, property_table
+from tests.conftest import ASPIRIN_ROW, CAFFEINE_ROW, fault, property_table
 
 
 def test_lookup_by_name(pubchem_api, fast_client):
@@ -42,9 +43,56 @@ def test_lookup_by_cid_and_limit(pubchem_api, fast_client):
     assert [r.cid for r in records] == [2244, 2519]
 
 
-def test_lookup_by_inchikey(pubchem_api, fast_client):
-    records = fast_client.lookup("BSYNRYMUTXBXSQ-UHFFFAOYSA-N", by="inchikey")
+@pytest.mark.parametrize(
+    "query",
+    [
+        "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+        "bsynrymutxbxsq-uhfffaoysa-n",
+        " InChIKey=BSYNRYMUTXBXSQ-UHFFFAOYSA-N ",
+        "inchikey= bsynrymutxbxsq-uhfffaoysa-n",
+    ],
+)
+def test_lookup_by_inchikey(pubchem_api, fast_client, query):
+    records = fast_client.lookup(query, by="inchikey")
     assert records[0].cid == 2244
+    assert "/inchikey/BSYNRYMUTXBXSQ-UHFFFAOYSA-N/" in str(
+        pubchem_api.calls.last.request.url
+    )
+
+
+@pytest.mark.parametrize(
+    "query", ["BSYNRYMUTXBXSQ", "bsynrymutxbxsq", "InChIKey=BSYNRYMUTXBXSQ"]
+)
+def test_lookup_by_connectivity_block(fast_client, query):
+    with respx.mock(base_url="https://pubchem.ncbi.nlm.nih.gov/rest/pug") as router:
+        route = router.get(path__regex=r"/compound/inchikey/BSYNRYMUTXBXSQ/property/.*")
+        route.respond(200, json=property_table(ASPIRIN_ROW))
+        assert fast_client.lookup(query, by="inchikey")[0].cid == 2244
+        assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "InChI=1S/H2O/h1H2",
+        "inchi=1S/H2O/h1H2",
+        "InChIKey=InChI=1S/H2O/h1H2",
+        "",
+        "InChIKey=",
+        "BSYNRYMUTXBXS",
+        "BSYNRYMUTXBXSQ-UHFFFAOYSA",
+        "BSYNRYMUTXBXSQ-UHFFFAOYSA-1",
+        "BSYNRYMUTXBXSQ-UHFFFAOYSA-N,BSYNRYMUTXBXSQ",
+        "BSYNRYMUTXBXSQ UHFFFAOYSA N",
+        "BßYNRYMUTXBXSQ-UHFFFAOYSA-N",
+    ],
+)
+def test_lookup_rejects_malformed_inchikey_before_request(fast_client, query):
+    with respx.mock(assert_all_called=False) as router:
+        router.route().respond(200, json=property_table(CAFFEINE_ROW))
+        with pytest.raises(BadQuery):
+            fast_client.lookup(query, by="inchikey")
+        assert router.calls.call_count == 0
 
 
 def test_lookup_by_smiles_uses_post_form(pubchem_api, fast_client):
@@ -89,6 +137,28 @@ def test_retries_on_503_then_succeeds(fast_client):
         route = router.get(path__regex=r"/compound/name/caffeine/property/.*")
         route.side_effect = [
             httpx.Response(503, json=fault("PUGREST.ServerBusy", "Too many requests")),
+            httpx.Response(200, json=property_table(CAFFEINE_ROW)),
+        ]
+        assert fast_client.lookup("caffeine")[0].cid == 2519
+        assert route.call_count == 2
+
+
+def test_retries_on_gateway_502_then_succeeds(fast_client):
+    with respx.mock(base_url="https://pubchem.ncbi.nlm.nih.gov/rest/pug") as router:
+        route = router.get(path__regex=r"/compound/name/caffeine/property/.*")
+        route.side_effect = [
+            httpx.Response(502, text="<html>502 Bad Gateway</html>"),
+            httpx.Response(200, json=property_table(CAFFEINE_ROW)),
+        ]
+        assert fast_client.lookup("caffeine")[0].cid == 2519
+        assert route.call_count == 2
+
+
+def test_retries_on_gateway_504_then_succeeds(fast_client):
+    with respx.mock(base_url="https://pubchem.ncbi.nlm.nih.gov/rest/pug") as router:
+        route = router.get(path__regex=r"/compound/name/caffeine/property/.*")
+        route.side_effect = [
+            httpx.Response(504, text="<html>504 Gateway Time-out</html>"),
             httpx.Response(200, json=property_table(CAFFEINE_ROW)),
         ]
         assert fast_client.lookup("caffeine")[0].cid == 2519
@@ -239,10 +309,16 @@ def test_rows_that_hold_only_a_cid_are_not_compounds(fast_client):
     assert [record.cid for record in both] == [2244]
 
 
-def test_no_cookies_are_kept_or_sent_back():
+def test_no_cookies_are_kept_or_sent_back(monkeypatch):
     """NCBI sets a session cookie; one client serves a whole server run, so sending
     it back tied every later request, of every user, to one session ID."""
     import httpx
+
+    # With a proxy in the environment httpx routes https:// through it, ahead of
+    # the transport swapped in below, and this test would call the real PubChem.
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
 
     from pubchem_finder.data.pug_rest import PubChemClient
 
@@ -267,3 +343,89 @@ def test_no_cookies_are_kept_or_sent_back():
         client.close()
     assert seen == [None, None, None]
     assert len(client._client.cookies.jar) == 0
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError]
+)
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_transient_transport_failure_then_success(fast_client, error, method):
+    with respx.mock(base_url="https://pubchem.ncbi.nlm.nih.gov/rest/pug") as router:
+        route = router.route(method=method, path__regex=r"/compound/.*/property/.*")
+        route.side_effect = [
+            error("temporary connection failure"),
+            httpx.Response(200, json=property_table(CAFFEINE_ROW)),
+        ]
+        records = (
+            fast_client.lookup("caffeine")
+            if method == "GET"
+            else fast_client.lookup("CCO", by="smiles")
+        )
+        assert records[0].cid == 2519
+        assert route.call_count == 2
+        if method == "POST":
+            assert (
+                route.calls[0].request.content
+                == route.calls[1].request.content
+                == b"smiles=CCO"
+            )
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError]
+)
+def test_transient_transport_failure_exhausts_budget(fast_client, error):
+    with respx.mock(base_url="https://pubchem.ncbi.nlm.nih.gov/rest/pug") as router:
+        route = router.get(path__regex=r"/compound/name/x/property/.*")
+        route.side_effect = error("still unavailable")
+        with pytest.raises(PubChemError, match="Request to PubChem failed") as caught:
+            fast_client.lookup("x")
+        assert route.call_count == fast_client.max_retries
+        assert isinstance(caught.value.__cause__, error)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadTimeout,
+        httpx.ConnectTimeout,
+        httpx.LocalProtocolError,
+        httpx.WriteError,
+    ],
+)
+def test_nonretryable_transport_failures_remain_single_attempt(fast_client, error):
+    with respx.mock(base_url="https://pubchem.ncbi.nlm.nih.gov/rest/pug") as router:
+        route = router.get(path__regex=r"/compound/name/x/property/.*")
+        route.side_effect = error("not retryable")
+        expected = (
+            PubChemTimeout
+            if issubclass(error, httpx.TimeoutException)
+            else PubChemError
+        )
+        with pytest.raises(expected):
+            fast_client.lookup("x")
+        assert route.call_count == 1
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_transport_and_http_retries_share_budget_and_backoff(
+    fast_client, monkeypatch, succeeds
+):
+    sleeps = []
+    monkeypatch.setattr("pubchem_finder.data.pug_rest.time.sleep", sleeps.append)
+    with respx.mock(base_url="https://pubchem.ncbi.nlm.nih.gov/rest/pug") as router:
+        route = router.get(path__regex=r"/compound/name/x/property/.*")
+        route.side_effect = [
+            httpx.ConnectError("temporary failure"),
+            httpx.Response(503),
+            httpx.Response(200, json=property_table(CAFFEINE_ROW))
+            if succeeds
+            else httpx.ReadError("still unavailable"),
+        ]
+        if succeeds:
+            assert fast_client.lookup("x")[0].cid == 2519
+        else:
+            with pytest.raises(PubChemError, match="still unavailable"):
+                fast_client.lookup("x")
+        assert route.call_count == fast_client.max_retries == 3
+        assert sleeps == [0.5, 1.0]

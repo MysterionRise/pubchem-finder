@@ -24,6 +24,7 @@ from rdkit.Chem import QED, FilterCatalog
 from rdkit.Chem.Scaffolds import MurckoScaffold
 
 from .chemistry import calculate_properties
+from .chemistry.properties import unlabelled
 from .core.limits import MAX_ATOMS
 from .models import MedchemProfile, ScaffoldGroup, SimilarityHit, StructuralAlert
 
@@ -59,22 +60,57 @@ def _sascorer() -> ModuleType | None:
 
 
 def sa_score(mol: Chem.Mol) -> float | None:
-    """Synthetic accessibility score, or None if unavailable."""
+    """Synthetic accessibility score of the unlabelled structure, or None if unavailable."""
     with _lock:  # the module lazily loads its fragment table on first use
         module = _sascorer()
         if module is None:
             return None
-        return round(float(module.calculateScore(mol)), 2)
+        return round(float(module.calculateScore(unlabelled(mol))), 2)
 
 
-def structural_alerts(mol: Chem.Mol) -> list[StructuralAlert]:
-    """PAINS, Brenk and NIH alerts matched by ``mol``."""
+def _input_atom_indices(mol: Chem.Mol, input_smiles: str) -> list[int]:
+    """Index in ``input_smiles`` of each atom of ``mol``.
+
+    The parser drops explicit hydrogens, so the indices of ``mol`` can differ
+    from the ones in the input string; this maps them back.
+    """
+    params = Chem.SmilesParserParams()
+    params.removeHs = False  # type: ignore[assignment]  # RDKit stub types this as the params class
+    full = Chem.MolFromSmiles(input_smiles, params)
+    if full is None:
+        raise ValueError(f"cannot re-parse {input_smiles!r} to map atom indices")
+    if full.GetNumAtoms() == mol.GetNumAtoms():
+        return list(range(mol.GetNumAtoms()))
+    for atom in full.GetAtoms():
+        atom.SetIntProp("_input_index", atom.GetIdx())
+    stripped = Chem.RemoveHs(full)
+    if stripped.GetNumAtoms() != mol.GetNumAtoms():
+        # Refuse rather than report indices that may point at the wrong atoms.
+        raise ValueError(
+            f"cannot map atom indices of {input_smiles!r}: parser kept "
+            f"{mol.GetNumAtoms()} atoms, hydrogen removal kept {stripped.GetNumAtoms()}"
+        )
+    return [atom.GetIntProp("_input_index") for atom in stripped.GetAtoms()]
+
+
+def structural_alerts(
+    mol: Chem.Mol, input_smiles: str | None = None
+) -> list[StructuralAlert]:
+    """PAINS, Brenk and NIH alerts matched by ``mol``.
+
+    Atom indices refer to ``input_smiles`` when given, else to ``mol``.
+    """
+    index_of = (
+        _input_atom_indices(mol, input_smiles)
+        if input_smiles is not None
+        else list(range(mol.GetNumAtoms()))
+    )
     alerts = []
     for entry in _filter_catalog().GetMatches(mol):
         props = set(entry.GetPropList())
         atoms = sorted(
             {
-                pair[1]
+                index_of[pair[1]]
                 for match in entry.GetFilterMatches(mol)
                 for pair in match.atomPairs
             }
@@ -109,11 +145,11 @@ def profile(mol: Chem.Mol, input_smiles: str) -> MedchemProfile:
         violations.append("H-bond donors > 5")
     if props["num_h_acceptors"] > 10:
         violations.append("H-bond acceptors > 10")
-    alerts = structural_alerts(mol)
+    alerts = structural_alerts(mol, input_smiles)
     return MedchemProfile(
         input_smiles=input_smiles,
         canonical_smiles=Chem.MolToSmiles(mol),
-        qed=round(float(QED.qed(mol)), 3),  # type: ignore[no-untyped-call]
+        qed=round(float(QED.qed(unlabelled(mol))), 3),  # type: ignore[no-untyped-call]
         sa_score=sa_score(mol),
         molecular_weight=props["molecular_weight"],
         logp=props["logp"],
@@ -129,16 +165,31 @@ def profile(mol: Chem.Mol, input_smiles: str) -> MedchemProfile:
     )
 
 
+def _largest_component(mol: Chem.Mol) -> Chem.Mol:
+    """The heaviest fragment of ``mol``; a salt's counter-ion must not add a series."""
+    frags = Chem.GetMolFrags(mol, asMols=True)
+    if len(frags) <= 1:
+        return mol
+    largest: Chem.Mol = max(
+        frags, key=lambda f: (f.GetNumHeavyAtoms(), Chem.MolToSmiles(f))
+    )
+    return largest
+
+
 def group_by_scaffold(hits: Sequence[SimilarityHit]) -> list[ScaffoldGroup]:
-    """Group hits by Murcko scaffold, best-scoring group first; order within a
-    group follows the input order."""
+    """Group hits by Murcko scaffold of their largest component, best-scoring group
+    first; order within a group follows the input order."""
     groups: dict[str, ScaffoldGroup] = {}
     for hit in hits:
         mol = Chem.MolFromSmiles(hit.smiles) if hit.smiles else None
         # A hit can be a polymer-sized PubChem record; Murcko scaffolds of those
         # take tens of seconds, so they group under "?" like unparsable ones.
         too_big = mol is not None and mol.GetNumAtoms() > MAX_ATOMS
-        key = murcko_scaffold(mol) if mol is not None and not too_big else "?"
+        key = (
+            murcko_scaffold(_largest_component(mol))
+            if mol is not None and not too_big
+            else "?"
+        )
         group = groups.get(key)
         if group is None:
             groups[key] = ScaffoldGroup(
