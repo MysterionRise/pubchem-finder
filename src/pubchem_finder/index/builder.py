@@ -24,7 +24,6 @@ from concurrent.futures import (
     FIRST_COMPLETED,
     Future,
     ProcessPoolExecutor,
-    as_completed,
     wait,
 )
 from dataclasses import dataclass, field, replace
@@ -88,6 +87,8 @@ ID_CHECK_BATCH = 2_000
 # Records to compare with RDKit before the build says that it is doing so.
 ID_CHECK_ANNOUNCE = 20_000
 POPCNT_BLOCK = 1 << 22  # rows of popcount read at a time when sorting
+# Seconds a wait for pattern chunks lasts before Ctrl+C is looked for (see below).
+_SIGNAL_POLL = 0.2
 
 EventFn = Callable[[str], None]
 
@@ -372,13 +373,21 @@ def build_pattern_chunks(
             for name in todo
         }
         try:
-            for fut in as_completed(futures):
-                try:
-                    report(fut.result())
-                except Exception as exc:
-                    raise IndexBuildError(
-                        f"Pattern fingerprints for {futures[fut]} failed: {exc}"
-                    ) from exc
+            waiting = set(futures)
+            while waiting:
+                # A timed wait, not as_completed's untimed one: the kernel may give
+                # Ctrl+C to another thread, and this one would sleep through it
+                # until a chunk finished. A timeout lets Python run the handler.
+                finished, waiting = wait(
+                    waiting, timeout=_SIGNAL_POLL, return_when=FIRST_COMPLETED
+                )
+                for fut in finished:
+                    try:
+                        report(fut.result())
+                    except Exception as exc:
+                        raise IndexBuildError(
+                            f"Pattern fingerprints for {futures[fut]} failed: {exc}"
+                        ) from exc
         except BaseException:
             _stop_pool(pool)
             raise
@@ -388,8 +397,10 @@ def build_pattern_chunks(
 def _stop_pool(pool: ProcessPoolExecutor) -> None:
     """End a pool at once after Ctrl+C or a failure: drop the queued chunks and
     terminate the running workers, instead of waiting for their chunks to finish."""
+    # shutdown() drops pool._processes, so take the workers first.
+    procs = list((pool._processes or {}).values())
     pool.shutdown(wait=False, cancel_futures=True)
-    for proc in list((pool._processes or {}).values()):
+    for proc in procs:
         proc.terminate()
 
 
