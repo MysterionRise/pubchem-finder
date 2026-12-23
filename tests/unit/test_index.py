@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,7 @@ from pubchem_finder.core.exceptions import (
 from pubchem_finder.index import builder as builder_mod
 from pubchem_finder.index import engine as engine_mod
 from pubchem_finder.index.builder import (
+    DEFAULT_FP_PARAMS,
     SdfSource,
     build_chunks,
     finalize,
@@ -222,6 +224,135 @@ def test_a_compound_scores_one_against_the_smiles_stored_for_it(tmp_path, tag):
         for query in (stored[cid]["smiles"], smiles):
             found = service.similarity_search(query, threshold=1.0, home=paths.home)
             assert [(hit.cid, hit.similarity) for hit in found.hits] == [(cid, 1.0)]
+
+
+def test_an_index_fingerprinted_before_the_fix_says_so_and_how_to_put_it_right(
+    tmp_path, sample_sdfs
+):
+    """Issue #187's other half: the fix cannot reach a chunk that is already built,
+    and the build skipped it as unchanged, so the index answered with wrong scores in
+    silence. Now it says which chunks, and the build it names does the work."""
+    paths = IndexPaths(tmp_path / "home")
+    build_chunks(paths, sources(sample_sdfs), workers=1)
+    finalize(paths)
+    merged = paths.load_manifest().chunks  # a chunk with no record is not merged
+    assert paths.load_manifest().chunk_fingerprints == dict.fromkeys(merged, "smiles")
+    assert "fingerprinted by pubchem-finder" not in (
+        service.index_status(paths.home).hint or ""
+    )
+    found = service.similarity_search(ASPIRIN, threshold=0.9, home=paths.home)
+    assert found.warning is None
+    assert service.index_status(paths.home).old_fingerprint_chunks == []
+
+    _as_2_2_3(paths, merged)
+    status = service.index_status(paths.home)
+    assert f"{len(merged)} of this index's {len(merged)} chunk(s)" in status.hint
+    assert "metformin 0.68" in status.hint
+    assert status.old_fingerprint_chunks == list(merged)
+    found = service.similarity_search(ASPIRIN, threshold=0.9, home=paths.home)
+    assert "fingerprinted by pubchem-finder 2.2.3 or earlier" in found.warning
+    # The index still answers: most compounds' scores are unaffected.
+    assert [(h.cid, h.smiles) for h in found.hits] == [(2244, ASPIRIN)]
+
+    # The build the message names has to do the work: the files are unchanged, so
+    # before #187 every chunk was skipped and the message came back identical.
+    built = {stats.name: stats.source.path for stats in paths.completed_chunks()}
+    files = [built[name] for name in merged]  # not the chunk that was never merged
+    assert all(f"--sdf {file}" in status.hint for file in files)
+    report = build_chunks(paths, sources([Path(f) for f in files]), workers=1)
+    finalize(paths)
+    assert sorted(report.rebuilt) == sorted(merged)
+    assert paths.load_manifest().chunk_fingerprints == dict.fromkeys(merged, "smiles")
+    after = service.index_status(paths.home)
+    assert after.old_fingerprint_chunks == []
+    assert "fingerprinted by pubchem-finder" not in (after.hint or "")
+    found = service.similarity_search(ASPIRIN, threshold=0.9, home=paths.home)
+    assert found.warning is None
+
+
+def _as_2_2_3(paths, merged):
+    """Put an index back in the state 2.2.3 left: neither the manifest nor the
+    chunks' own stats record what was fingerprinted."""
+    data = json.loads(paths.manifest.read_text())
+    del data["chunk_fingerprints"]
+    paths.manifest.write_text(json.dumps(data))
+    for name in merged:
+        stats = json.loads(paths.chunk_stats(name).read_text())
+        del stats["fingerprint_of"]
+        paths.chunk_stats(name).write_text(json.dumps(stats))
+
+
+def test_a_chunk_fingerprinted_again_but_not_yet_merged_is_left_to_the_merge_warning(
+    tmp_path, sample_sdfs
+):
+    """It needs no rebuild, only the merge that `_unmerged_warning` already asks
+    for: naming it in both messages would print two different commands for it."""
+    paths = IndexPaths(tmp_path / "home")
+    build_chunks(paths, sources(sample_sdfs), workers=1)
+    finalize(paths)
+    merged = paths.load_manifest().chunks
+    _as_2_2_3(paths, merged)
+    done, *rest = merged
+    stats = json.loads(paths.chunk_stats(done).read_text())
+    stats["fingerprint_of"] = "smiles"  # fingerprinted again, merge not run yet
+    paths.chunk_stats(done).write_text(json.dumps(stats))
+
+    status = service.index_status(paths.home)
+    assert status.old_fingerprint_chunks == rest
+    assert f"{len(rest)} of this index's {len(merged)} chunk(s)" in status.hint
+    assert done not in status.hint.split("were fingerprinted")[0]
+
+    # And the merge carries each chunk's own record, rather than taking this
+    # version's word for every chunk it merges.
+    finalize(paths, force=True)
+    assert paths.load_manifest().chunk_fingerprints == {
+        name: ("smiles" if name == done else None) for name in merged
+    }
+    assert service.index_status(paths.home).old_fingerprint_chunks == rest
+
+
+def test_the_fingerprint_warning_names_three_chunks_and_counts_the_rest():
+    """An index of all of PubChem has 359 chunks; the message names a few."""
+    from pubchem_finder.index.layout import Manifest
+
+    names = [f"chunk{n}" for n in range(5)]
+    manifest = Manifest(
+        fp_type="Morgan",
+        fp_params=dict(DEFAULT_FP_PARAMS),
+        n_compounds=1,
+        n_failed=0,
+        chunks=names,
+        built_at=datetime.now(UTC),
+        pubchem_finder_version="2.2.3",
+        rdkit_version="2026.9.3",
+        fpsim2_version="0.7.4",
+    )
+    warning = service._old_fingerprints_warning(manifest, [], Path("/data"))
+    assert "5 of this index's 5 chunk(s) (chunk0, chunk1, chunk2 and 2 more)" in warning
+    # No file is known for any of them, so no build command is invented.
+    assert "--sdf FILE" not in warning
+    assert "a new index in another data directory" in warning
+
+
+def test_a_demo_index_without_the_fingerprint_record_is_not_called_stale(
+    tmp_path, monkeypatch
+):
+    """A demo index that 2.2.3 built is reused whenever RDKit and FPSim2 are
+    unchanged, and its manifest records nothing either -- but it was always built
+    from the SMILES in the shipped set, so it must not ask for a rebuild."""
+    from pubchem_finder.index import demo
+
+    monkeypatch.setenv("PUBCHEM_FINDER_DEMO", "1")
+    demo.ensure_built(tmp_path)
+    demo_paths = IndexPaths(demo.demo_home(tmp_path))
+    data = json.loads(demo_paths.manifest.read_text())
+    del data["chunk_fingerprints"]
+    demo_paths.manifest.write_text(json.dumps(data))
+
+    found = service.similarity_search(ASPIRIN, threshold=0.4, home=tmp_path)
+    assert found.search_scope == "demo"
+    assert found.hits[0].cid == 2244
+    assert found.warning is None
 
 
 def test_every_indexed_compound_finds_itself(built_home):

@@ -104,6 +104,61 @@ async def test_tools_are_listed_with_schemas():
     ]
 
 
+SMILES_PARAMETERS = {"smiles", "smiles_a", "smiles_b", "reference_smiles"}
+
+# Tools whose SMILES is a whole structure, which has to come from the user or a tool.
+TOOLS_TAKING_SMILES = {
+    "compound_properties",
+    "standardize",
+    "compare",
+    "similarity_search",
+    "pubchem_similarity_search",
+    "pubchem_exact_match",
+    "draw_molecules",
+    "medchem_profile",
+}
+
+# The two search tools whose query is a fragment naming a chemical class, which no
+# lookup returns: writing one is the point, so they carry the rule for a whole
+# compound alone.
+FRAGMENT_PARAMETERS = {
+    ("substructure_search", "query"),
+    ("pubchem_substructure_search", "smiles"),
+}
+
+
+async def test_every_smiles_parameter_says_where_the_structure_comes_from():
+    """Issue #192: models passed a SMILES written from memory in 29 of 37 questions
+    that named a compound; of 38 remembered structures checked against PubChem's
+    record, 7 differed, so the wrong structure was searched. The rule has to sit in
+    the schema, where the argument is filled in, not only in the server
+    instructions."""
+    async with Client(mcp) as client:
+        tools = (await client.list_tools()).tools
+    annotated, fragments = set(), set()
+    for tool in tools:
+        for name, schema in tool.input_schema["properties"].items():
+            where = f"{tool.name}.{name}"
+            description = schema.get("description", "")
+            if (tool.name, name) in FRAGMENT_PARAMETERS:
+                assert "fragment" in description, where
+                assert "pubchem_lookup" in description, where
+                fragments.add((tool.name, name))
+            elif name in SMILES_PARAMETERS:
+                assert "pubchem_lookup" in description, where
+                assert "from memory" in description, where
+                annotated.add(tool.name)
+    assert annotated == TOOLS_TAKING_SMILES
+    assert fragments == FRAGMENT_PARAMETERS
+
+
+async def test_the_instructions_say_to_look_a_named_compound_up_first():
+    async with Client(mcp) as client:
+        instructions = client.instructions
+    assert "call pubchem_lookup first" in instructions
+    assert "never write a named compound's SMILES from memory" in instructions
+
+
 async def test_every_tool_is_annotated_read_only_with_a_title():
     """Anthropic's Software Directory Policy requires readOnlyHint, destructiveHint
     and title on every tool; openWorldHint marks the tools that call PubChem."""

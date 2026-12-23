@@ -122,7 +122,10 @@ def ensure_built(home: Path, on_event: EventFn | None = None) -> Path:
         building = target.parent / f".building-{uuid.uuid4().hex}"
         try:
             _build(building, on_event)
-            if target.exists():  # left by a build that was interrupted while moving in
+            # Only what a build left behind while moving in. A complete index is
+            # another process's, which won the race: keep it, and let the rename
+            # fail into the branch below that uses it.
+            if target.exists() and IndexPaths(target).load_manifest() is None:
                 shutil.rmtree(target)
             try:
                 os.rename(building, target)

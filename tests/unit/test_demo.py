@@ -96,6 +96,52 @@ def test_losing_a_race_with_another_process_uses_its_index(tmp_path, monkeypatch
     assert [p.name for p in (tmp_path / "demo").iterdir()] == [home.name]
 
 
+def test_a_finished_index_from_another_process_is_not_deleted(tmp_path, monkeypatch):
+    """The losing build used to remove the index that won the race: the winner's
+    index is complete, so it is kept and used, and only a half-moved one is cleared.
+
+    The sibling test above installs the competitor while `os.rename` runs, which
+    closes the window this covers: the competitor here finishes first, before the
+    losing build looks at the target at all.
+    """
+    import shutil
+
+    real = demo._build
+    target = demo.demo_home(tmp_path)
+    sentinel = target / "built-by-the-winner"
+
+    def build_then_lose(home, on_event):
+        real(home, on_event)
+        shutil.copytree(home, target)  # the other process finished first
+        sentinel.write_text("winner")
+
+    monkeypatch.setattr(demo, "_build", build_then_lose)
+    assert demo.ensure_built(tmp_path) == target
+    assert sentinel.exists(), "the winner's index was replaced"
+    assert sentinel.read_text() == "winner"
+    assert IndexPaths(target).load_manifest() is not None
+    assert [p.name for p in (tmp_path / "demo").iterdir()] == [target.name]
+
+
+def test_a_half_moved_index_is_cleared_before_the_rename(tmp_path, monkeypatch):
+    """What the removal is for: a build stopped while moving in leaves a directory
+    with no manifest, which no reader can use and the next build replaces."""
+    import shutil
+
+    real = demo._build
+    target = demo.demo_home(tmp_path)
+
+    def build_over_a_stopped_move(home, on_event):
+        real(home, on_event)
+        shutil.copytree(home, target)
+        IndexPaths(target).manifest.unlink()  # stopped before the manifest landed
+
+    monkeypatch.setattr(demo, "_build", build_over_a_stopped_move)
+    assert demo.ensure_built(tmp_path) == target
+    assert IndexPaths(target).load_manifest() is not None
+    assert [p.name for p in (tmp_path / "demo").iterdir()] == [target.name]
+
+
 def test_failed_build_leaves_nothing_behind(tmp_path, monkeypatch):
     def broken(*args, **kwargs):
         raise OSError(28, "No space left on device")

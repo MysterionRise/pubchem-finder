@@ -24,7 +24,11 @@ classifiers = [
 ]
 dependencies = [
     # 2026.9.2's macOS wheels raise "bad any cast" from MurckoDecompose, which breaks
-    # every scaffold. Drop the exclusion once RDKit ships a fixed release.
+    # every scaffold. 2026.9.3's first macOS wheels (2026-11-30) had the same bug;
+    # RDKit re-published them under the same version with build tag 1 on 2026-12-11,
+    # so this exclusion never covered that one and no specifier can -- a cached
+    # build-0 wheel still crashes. The daily released-wheel smoke test is what
+    # catches it; reinstall with --no-cache-dir if scaffolds fail on macOS.
     "rdkit>=2024.9,!=2026.9.2",
     "numpy>=2",
     "httpx>=0.28",
