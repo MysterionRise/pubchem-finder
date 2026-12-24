@@ -54,6 +54,11 @@ Python 3.11 to 3.14 are supported and tested in CI.
 - **Monthly real-data check**: the real-data end-to-end workflow below, on master.
   Failures in the scheduled wheel, weekly live PubChem, or monthly real-data checks
   open a `ci-failure` issue that closes when the next run passes.
+- **Retry abandoned CI jobs**: when GitHub assigns no runner to a job, it ends after
+  about 15 minutes having run nothing, and `ci-ok` fails with "a job ended abandoned"
+  although the diff is fine. That run is re-run once, automatically, and only when
+  every job that did not succeed ended that way, so a real failure is never retried.
+  A run abandoned twice is left for a person: re-run it from the Actions tab.
 - **Real-data end-to-end** (on demand, monthly, and in every release dry run): downloads real PubChem SDF
   chunks, builds an index with substructure search, runs every CLI command and every MCP
   tool against it and against PubChem, and writes build time, file sizes, memory and query
