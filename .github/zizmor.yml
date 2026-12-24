@@ -1,5 +1,14 @@
 # zizmor (GitHub Actions security linter) settings; it runs as a pre-commit hook.
 rules:
+  # `workflow_run` is flagged because it runs with write access to the base
+  # repository while a fork decides what the run contained. What makes that
+  # dangerous is checking out or executing the code under test; retry-abandoned.yml
+  # does neither. It has no checkout at all, reads the finished run through the
+  # API, uses run data only as data (never as shell or jq code), and its one write
+  # is re-running that same run's failed jobs. See the comments in the file.
+  dangerous-triggers:
+    ignore:
+      - retry-abandoned.yml
   # Suggests GitHub's newer `$/...` syntax for calling a workflow in this
   # repository; actionlint doesn't know it yet, so keep `./...`.
   self-repository:
