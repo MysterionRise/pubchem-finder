@@ -1,0 +1,101 @@
+name: Retry abandoned CI jobs
+
+# GitHub sometimes assigns no runner to a job. It waits about 15 minutes, then ends
+# the job as `cancelled` with no runner and no step ever run, and reports the result
+# `abandoned`, which CI's `ci-ok` gate prints as "a job ended abandoned". Because
+# `ci-ok` is the required check, a pull request is then blocked by a capacity blip
+# rather than by anything in its diff. Nothing inside the job can retry, because the
+# job never starts, so until now someone had to notice and re-run it by hand.
+#
+# macOS is where it happens: six CI runs since 2026-12-01 ended this way, five of
+# which nobody ever re-ran, and `test (macos-latest, 3.12)` was abandoned three times
+# in eleven hours on pull request #294 while every other job passed.
+#
+# This re-runs such a run once. Three things keep it off a real failure:
+#   - the run as a whole concluded `failure`, which excludes a run someone cancelled
+#     or that a newer push superseded (every one of those concludes `cancelled`),
+#   - every job that did not succeed sat in the queue for about the 15 minutes
+#     GitHub waits before giving up. A job cancelled while merely queued looks
+#     identical otherwise, and ends in seconds rather than minutes,
+#   - it was the run's first attempt, so this adds at most one retry and never
+#     argues with a person who has already re-run it.
+# One retry covers a blip, not an outage: the incident above needed three, and a
+# run that is abandoned twice is left for a person to judge.
+#
+# Note: `workflow_run` workflows run only from the default branch, so this takes
+# effect when it reaches master and cannot be exercised by the pull request adding it.
+
+on:
+  workflow_run:
+    # Matched by CI's `name:`, not by its path: renaming CI turns this off.
+    workflows: ["CI"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      # No checkout: this workflow holds write access to Actions in the base
+      # repository, also for a pull request from a fork, so it reads the run through
+      # the API and never fetches or runs anything from the branch under test. Job
+      # names come from the workflow file of the merge commit, which a fork writes,
+      # so they are data here and never reach a shell or a jq program as code.
+      - name: Re-run the jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          GATE_JOB: ci-ok
+          # Seconds in the queue that mark a job GitHub gave up on, against the
+          # roughly 900 it waits. Measured: every abandoned job in this repository's
+          # history burned 900 or 901 seconds, every job cancelled while queued 105
+          # or fewer.
+          ABANDONED_AFTER: 840
+        run: |
+          set -euo pipefail
+          # One page: CI has far fewer than 100 jobs, and --paginate can stop without
+          # saying so. `jq -e` so a missing count aborts rather than reads as zero.
+          gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json
+          total=$(jq -e '.total_count | numbers' jobs.json)
+          if [ "$total" -gt 100 ]; then
+            echo "::notice::$total jobs is more than this reads; leaving the run alone"
+            exit 0
+          fi
+          # Cancelled, with no runner, no step recorded, and a full queue burn behind
+          # it. `and` short-circuits, so the timestamps are only read once the job is
+          # known to have finished.
+          never_started="
+            .conclusion == \"cancelled\"
+            and (.steps | length) == 0
+            and ((.runner_name // \"\") == \"\")
+            and (((.completed_at | fromdate) - (.started_at | fromdate)) >= $ABANDONED_AFTER)
+          "
+          # The gate fails because an abandoned job did, so its failure says nothing
+          # of its own and would otherwise make this never retry. It still counts
+          # when it is itself the job that never started. Renaming it stops the
+          # retrying rather than starts retrying a real failure, which is the safe
+          # way round.
+          failed=$(jq -e "[.jobs[] | select(.name != \"$GATE_JOB\" or ($never_started)) | select(.conclusion != \"success\" and .conclusion != \"skipped\")] | length" jobs.json)
+          abandoned=$(jq -e "[.jobs[] | select($never_started)] | length" jobs.json)
+          names=$(jq -r "[.jobs[] | select($never_started) | .name] | join(\", \")" jobs.json | tr -d '\r\n')
+          echo "jobs that did not succeed: $failed; of those, never started: $abandoned"
+          # Positively, so that a count this cannot compare declines the retry: a
+          # failing `[ ]` inside an `if` condition is exempt from `set -e`.
+          if [ "$failed" -gt 0 ] && [ "$failed" -eq "$abandoned" ]; then
+            echo "::notice::no runner was assigned to $names; re-running the failed jobs once"
+            # Where the gate itself is the abandoned job, this may find nothing to
+            # re-run: the endpoint re-runs the jobs that failed, and the gate is
+            # cancelled rather than failed. No CI abandonment has been the gate yet
+            # (it runs on ubuntu; all six were macOS).
+            gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
+          else
+            echo "::notice::not every unsuccessful job was abandoned; leaving it alone"
+          fi
