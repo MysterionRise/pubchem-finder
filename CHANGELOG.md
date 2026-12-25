@@ -13,8 +13,32 @@ All notable changes to this project are documented here. The format follows
 - Add `pubchem exact --max` and `max_records` for `pubchem_exact_match` (1 to 200, default 25). The result limit can now be raised when the search reaches it (#162).
 - `examples/langgraph_client.py`: a LangGraph agent with pubchem-finder's tools over MCP (#34).
 
-### Fixed
+### Changed
 
+- `pubchem similarity` and `pubchem_similarity_search` rank PubChem's candidates by ECFP4 before cutting to `max_records`, instead of re-sorting the first N PubChem listed (#155). Each query now asks PubChem for up to 200 candidates, a larger request than before, even with a small `--max`. `truncated` in JSON output now means the 200-candidate cap was reached, not that `max_records` was; a consumer that treated `truncated` as "raise max" should read it as "try a higher threshold" instead, and it is false for queries that previously reported true.
+
+- SMILES and SMARTS inputs with a space, tab, line break, or non-ASCII character are refused with an error instead of being cut at that point. Previously `CCO CCN` or `CCO😀` was silently answered as ethanol. Clients that sent a `SMILES name` line or several structures in one string now get an error and should send one structure per call, joining the parts of a mixture with `.` (#212).
+
+- A SMARTS passed where a SMILES belongs is refused when its atoms are written as
+  atomic numbers (#212). RDKit reads `[#6]` in a SMILES as a carbon without hydrogens,
+  so phenol written `[#6]1:[#6]:[#6]:[#6]:[#6]:[#6]:1-[#8]` came back with a molecular
+  weight of 88.07 instead of 94.11. That covers atoms with an isotope too (`[13#6]`).
+  A CXSMILES extension (`C[C@H](N)C(=O)O |&1:1|`) is refused with a message that names
+  it: its stereo groups were read and then dropped, so a racemate came back as one
+  enantiomer. In a `.smi` batch file, where the extension used to be read as the start
+  of the row's id, the row now gets that error.
+
+- Index builds inherit existing fingerprint settings when `--radius` and
+  `--fp-size` are omitted. These options are refused with `--demo` or a
+  substructure-only build, which previously ignored them (#227).
+
+- Batch commands exit with status 1 when every input row fails, while retaining the error CSV and summary (#216).
+
+- Local index searches report invalid `PUBCHEM_FINDER_INDEX_MODE` values instead of silently choosing `auto` (#228).
+
+- An empty `--home` is refused instead of using the current directory, and commands printed in messages quote the data directory with `shlex.quote` (part of #231).
+
+### Fixed
 - The MCP server tells models where a structure comes from, so a named compound is
   looked up instead of recalled (#192). Models passed a SMILES written from memory in 29
   of 37 questions that named a compound; of 38 remembered structures checked against
@@ -43,8 +67,6 @@ All notable changes to this project are documented here. The format follows
   loser had deleted under it. Only a directory with no manifest, left by a build stopped
   while moving its index into place, is cleared now.
 - InChIKey lookups reject an InChI or malformed key before any PubChem request, normalize letter case and an optional `InChIKey=` prefix, and retain 14-letter connectivity-block searches (part of #190).
-
-- `pubchem similarity` and `pubchem_similarity_search` rank PubChem's candidates by ECFP4 before cutting to `max_records`, instead of re-sorting the first N PubChem listed (#155). Each query now asks PubChem for up to 200 candidates, a larger request than before, even with a small `--max`. `truncated` in JSON output now means the 200-candidate cap was reached, not that `max_records` was; a consumer that treated `truncated` as "raise max" should read it as "try a higher threshold" instead, and it is false for queries that previously reported true.
 - MCP output schemas now declare `pubchem_url` for compound records, search
   hits, and bioactivity summaries, matching the fields returned by the tools
   (#233).
@@ -53,7 +75,6 @@ All notable changes to this project are documented here. The format follows
 - Molecule captions use a readable fixed font, wrap to three lines, and end in an ellipsis when longer, in both grids and similarity maps. The triage prompt asks for short captions and lists alert names in the text (part of #221).
 - The `compare` tool description and `ecfp4_tanimoto` field explain that its 2048-bit fingerprint can give a different score from the 1024-bit search default for the same pair. The scores and fingerprint settings are unchanged (#220).
 - Relative `--home` and `PUBCHEM_FINDER_HOME` values warn with the resolved data directory. They still resolve against the process working directory; use an absolute path in MCP client configurations (#231).
-- SMILES and SMARTS inputs with a space, tab, line break, or non-ASCII character are refused with an error instead of being cut at that point. Previously `CCO CCN` or `CCO😀` was silently answered as ethanol. Clients that sent a `SMILES name` line or several structures in one string now get an error and should send one structure per call, joining the parts of a mixture with `.` (#212).
 - `index build` fingerprints the structure it stores and shows (#187). Read from
   PubChem's mol block, a compound with an imine or amidine N-H kept that hydrogen as an
   atom, so 0.8% of PubChem did not match themselves: metformin scored 0.68 against its
@@ -63,14 +84,6 @@ All notable changes to this project are documented here. The format follows
   the SMILES) is not used: RDKit reads only its first word. A chunk built before this
   fix keeps its fingerprints until it is built again; chunks built from now on record
   `fingerprint_of: "smiles"`, so older ones can be told apart.
-- A SMARTS passed where a SMILES belongs is refused when its atoms are written as
-  atomic numbers (#212). RDKit reads `[#6]` in a SMILES as a carbon without hydrogens,
-  so phenol written `[#6]1:[#6]:[#6]:[#6]:[#6]:[#6]:1-[#8]` came back with a molecular
-  weight of 88.07 instead of 94.11. That covers atoms with an isotope too (`[13#6]`).
-  A CXSMILES extension (`C[C@H](N)C(=O)O |&1:1|`) is refused with a message that names
-  it: its stereo groups were read and then dropped, so a racemate came back as one
-  enantiomer. In a `.smi` batch file, where the extension used to be read as the start
-  of the row's id, the row now gets that error.
 - Local similarity results say when they were cut at `top_k` (#191). A list of 20 looked
   like the whole answer, so counts were reported as totals: "17 hits in 4 series" where
   44 compounds in 17 series reach the threshold. `similarity_search` returns
@@ -103,10 +116,6 @@ All notable changes to this project are documented here. The format follows
 - Demo similarity and substructure results keep their caveat in a short `note`
   and expose build instructions and live-search alternatives separately in `hint`
   (#224).
-- Index builds inherit existing fingerprint settings when `--radius` and
-  `--fp-size` are omitted. These options are refused with `--demo` or a
-  substructure-only build, which previously ignored them (#227).
-- Batch commands exit with status 1 when every input row fails, while retaining the error CSV and summary (#216).
 - Batch inputs with oversized CSV or TSV fields report the file and line. A parsing error after valid rows preserves an existing output file (#216).
 - Batch mode no longer destroys its input when standard input comes from the `-o` file
   (#195). `props -i - -o lib.smi < lib.smi` kept 179 of 5,000 rows and
@@ -128,8 +137,6 @@ All notable changes to this project are documented here. The format follows
   descriptor (`-o /dev/stdout`, `-o >(gzip > out.csv.gz)`) is written directly, as
   before. The output no longer has to be readable, which had refused a write-only file,
   and `-o /dev/stdout` under a pipe on macOS.
-
-- Local index searches report invalid `PUBCHEM_FINDER_INDEX_MODE` values instead of silently choosing `auto` (#228).
 - `compound_properties`, `medchem_profile`, and the JSON output of `props` and `triage` serialize molecular weight, LogP, and TPSA to three decimal places. Batch CSV uses the same precision for these descriptors (#162).
 - Recognize mixed-case SDF and gzip suffixes, reject filenames without a chunk name, and reuse existing chunks named by older releases (#152).
 - Batch inputs accept UTF-8 with a BOM, including standard input, without losing
@@ -150,14 +157,10 @@ All notable changes to this project are documented here. The format follows
   compound; the lower CID now wins. The search asks FPSim2 for one hit past the
   cut and widens the ask only while the cut is tied, instead of stopping at
   whichever tied compound FPSim2 happened to place in the slot.
-
-- An empty `--home` is refused instead of using the current directory, and commands printed in messages quote the data directory with `shlex.quote` (part of #231).
-
 - CLI commands and MCP tools can start on Linux without RDKit’s drawing libraries. Drawing reports which libraries are needed when they are missing (#175).
 - SDF indexing skips records with no atoms and replaces a `PUBCHEM_SMILES` tag that
   RDKit cannot parse with a SMILES generated from the structure (#169). A chunk built
   before this fix keeps its stored values until its source file changes and is rebuilt.
-
 - A failed SDF chunk download no longer ends a build that may already have run for hours.
   Timeouts, dropped connections and the 408, 425, 429, 500, 502, 503 and 504 answers from
   the mirror are retried, up to four attempts with the pause doubling from five seconds,
@@ -165,7 +168,166 @@ All notable changes to this project are documented here. The format follows
   is retried the same way. A permanent answer (a 404, a checksum file that cannot be read)
   still fails on the first try (#121).
 - Single-atom molecules in similarity-map drawings get an ordinary depiction instead of failing the whole image; other panels keep their similarity maps (part of #194).
+- Molecule captions keep `µ` and other non-ASCII characters instead of drawing a box
+  (part of #158). `IC50 5 µM` was drawn with the micro sign as the missing-glyph box, in
+  `draw --legend` and in the `legends` of `draw_molecules`, because Pillow's built-in
+  caption font has no glyph for `µ`. Captions in grids and similarity maps now use the
+  first of DejaVu Sans, Arial and Liberation Sans that is installed, and the three-line
+  wrap and its ellipsis measure with that font. Only the characters those fonts carry
+  are drawn: Chinese, Japanese and Korean are still the box, and so is `µ` itself where
+  none of the three is installed and the built-in font is used. Only the caption font is
+  addressed here; the highlighting faults the issue also lists are not.
+- SMILES written with explicit hydrogens on a ring double bond no longer come back as
+  the other E/Z isomer (#185). `[H]/C1=C(/[H])CCCCCC1` is (E)-cyclooctene, and
+  `compound_properties`, `props`, `standardize`, `medchem_profile` and the drawings all
+  answered with the Z form; `standardize` returned the flipped structure with
+  `changed: false`, and `compare` scored the two spellings 1.0, because ECFP4 and MACCS
+  do not see double-bond geometry, so nothing in the output gave it away. The
+  explicit-hydrogen spelling of 4 of the 1,932 demo drugs read as a different isomer
+  from their PubChem spelling: pacritinib, simeprevir, paritaprevir and glecaprevir.
+  RDKit drops the written-out hydrogens as it parses and moves the direction of a
+  removed bond onto the ring-closure bond with the wrong sense; 2026.09.1 and 2026.09.3
+  both do it. The service and the drawing path now share one parser, which keeps those
+  hydrogens while parsing and rebuilds the bond directions from the double-bond stereo
+  afterwards. `compare` scores and local index hits are unchanged, since their
+  fingerprints never saw the geometry.
+- `substructure_search` and `substructure` match a SMILES fragment with an open
+  valence or a `*`, instead of finding nothing and reporting the search as complete
+  (part of #186). A bracket atom whose valence is not filled, such as the `[N+]` of
+  `[N+](=O)[O-]`, carries unpaired electrons, and only an atom with the same count
+  matched: the query found 0 of the demo set's 36 nitro compounds, and nothing on a
+  444,793-compound index where 27,245 candidates were checked, both with
+  `exhaustive: true`, which reads as "no indexed compound has a nitro group".
+  `[NH]C(=O)`, `[OH]` and `[N+]` found nothing of 736, 1,766 and 1,585 demo
+  candidates in the same way, and a `*` matched only dummy atoms. A SMILES query is
+  now read as a query molecule, as SMARTS mode already read it: `[N+](=O)[O-]`
+  returns the demo set's 36 nitro compounds, and `*` matches all 1,932 of its
+  compounds, of which at most `max_hits` (1,000) are returned. SMARTS mode, and a
+  query with no open valence or `*`, are unchanged. A SMILES-mode `[OH]` or `[NH2]`
+  matches any oxygen or nitrogen, which is how `C(=O)[OH]` was already read; the tool
+  description still does not say how the two modes read the same string, and still
+  tells models to pass the query to `draw_molecules` as the SMARTS.
+- `draw_molecules` with `highlight="diff"` (and `draw --highlight diff`) no longer marks
+  a ring the molecule shares with the reference as new because of the order the
+  reference's SMILES is written in (part of #193). The shared core was laid on the
+  reference's first match and never re-chosen, so with cyclohexylbenzene written
+  `C1CCCCC1c1ccccc1` the core sat on the reference's saturated ring while it sat on the
+  molecule's aromatic one, and every core atom counted as changed: benzene came back with
+  all 6 of its atoms highlighted as new, toluene 7 of 7 and chlorobenzene 7 of 7, where
+  the same reference written `c1ccccc1C1CCCCC1` highlighted nothing, the methyl and the
+  chlorine. Atorvastatin had 40 of its 41 atoms highlighted, the phenyl it shares with
+  the reference among them, and procyclidine as PubChem writes it marked the phenyl ring
+  of a fragment it contains as added while leaving the cyclohexyl one alone. The
+  reference's match and the molecule's are now chosen together, keeping the pair with the
+  fewest aromatic-to-saturated flips, and up to 2,000 ways of laying the core are now
+  tried on the reference as well as on the molecule: both spellings give nothing, the
+  methyl and the chlorine, and both procyclidine fragments nothing. Where several
+  placements of the core tie on flips the first one found is still used, so the
+  reference's spelling can still decide which of several equally good rings is shown as
+  shared: atorvastatin against cyclohexylbenzene keeps its fluorophenyl unhighlighted
+  when the reference is written `C1CCC(CC1)c1ccccc1` and its other phenyl when it is
+  written `C1(c2ccccc2)CCCCC1`, 35 of 41 atoms highlighted either way. The common-core
+  search, its time limit, the RASCAL fallback and the "difference not computed" caption
+  are unchanged.
+- Ctrl+C during `index build` no longer leaves an index marked complete with a
+  compound's substructure bits missing, and ends the command on one line with exit
+  130 rather than exit 0 or a `KeyboardInterrupt` traceback (part of #196). RDKit's
+  substructure matcher installs its own SIGINT handler while a match runs, so a
+  Ctrl+C ended that match early and was never raised in Python: 8 of 9 interrupted
+  one-file builds held exactly one compound whose pattern fingerprint had lost 12 to
+  81 bits, and 6 of those went on to print "Index ready" and exit 0. A substructure
+  search for that compound's own SMILES then returned 1 of its 2 copies, with
+  `exhaustive` true and no warning, and `index build` again said "index up to date";
+  Morgan fingerprints were identical in all of them, so similarity search was not
+  affected. Eight-file builds exited 130 but still left one damaged compound in 6, 1
+  and 5 of their 8 pattern chunks. Pattern fingerprinting now always runs in worker
+  processes that block SIGINT for their whole life, including a one-chunk build and
+  `index build --demo`, which used the main process; a chunk raises before its json
+  marks it done, and the parent drops the queued chunks and terminates the running
+  workers. Chunks finished before the Ctrl+C are kept and a re-run carries on from
+  them, except under `--demo`, which builds in a temporary directory and so starts
+  again. Windows has no per-thread signal mask, so the masking is skipped there and
+  Ctrl+C still reaches the workers. A pattern chunk an earlier release marked
+  complete keeps its bits: nothing names it, and the build still says the index is
+  up to date.
+- A PubChem reply that the tool cannot read is no longer cached, so the error is not
+  replayed from disk for the next 7 days (part of #198). The body was stored as soon
+  as PubChem answered 200, before any parser had seen it, so a maintenance notice
+  (`{"status": "maintenance"}`) for `pubchem_description`, a `pubchem_synonyms` body
+  whose `Information` entries were strings, and a `pubchem_lookup` property row whose
+  `MolecularWeight` was an object each failed once against PubChem and then from the
+  cache on every later call, in a new server process too, with no request sent: one
+  faulted description reply made 12 of 12 `pubchem_description` calls fail, 11 of them
+  from the cache. `PubChemClient.request` now takes the caller's parser and runs it
+  before a body is stored, and the property, structure-search, description, synonyms,
+  xrefs, assay summary and annotation calls all pass theirs. A cached entry its parser
+  rejects is ignored and the request goes to PubChem again, which replaces the entry
+  once a reply parses, so one written by an earlier release stops being replayed
+  without `cache clear`. The first call still fails; it is the repeat that now reaches
+  PubChem again. A damaged cache file still ends `cache info` and `cache clear` in a
+  traceback, and an entry dated in the future still never expires.
+- `pubchem_annotations` names the entries it cannot read instead of dropping them
+  without a trace (part of #202). PubChem serves some entries as external tables, and an
+  entry with no readable text was skipped: CID 23665637's Drug and Medication
+  Information came back `annotations: []`, `n_total: 0`, `truncated: false`, though
+  PubChem has three entries there (ClinicalTrials.gov, EU Clinical Trials Register, EMA
+  Drug Information), and aspirin's Food Additives and Ingredients came back the same
+  way. In 21 of the 40 sections that returned data, 160 of 1,442 entries were dropped
+  this way, 19 of 48 in aspirin's Drug and Medication Information. The result now
+  carries `unread`: the section path and name of every entry with no readable text,
+  tables and images alike, with PubChem's row count in brackets where it gives one. The
+  tables themselves are still not read, so `annotations` and `n_total` count what could
+  be read as before, and `unread` carries no link to the page. It reaches the MCP tool's
+  result and `pubchem annotations --json`; the command's plain output is unchanged.
+- A file `index build --sdf` refuses because one ID stands for different compounds no
+  longer blocks every later build (part of #215). The refused chunk stayed complete in
+  the chunks directory, so the next build took it up and failed with the same
+  collision, whatever it was asked to do: adding another library, removing substructure
+  search, and `index build --with-substructure`, the command `index status` itself
+  printed to add it. `index status` meanwhile said `ready` with `unmerged_chunks` empty
+  and no hint, and the only trace was `chunks_built` 2 against `chunks_in_index` 1. The
+  refusal now unmarks the chunk it names, so no later merge takes it, and says that it
+  "is not kept as a chunk" in place of asking for `<home>/chunks/<name>.json` to be
+  deleted by hand. Where the refused chunk is one the index already holds, it is
+  unmarked all the same: `index status` lists it in `unmerged_chunks` and warns that
+  the index is behind its files, similarity hits from it come back without a structure,
+  and substructure search and the next merge leave its compounds out, until it is built
+  from its file again; the hint still names `index build --sdf FILE`, which the
+  collision refuses again while it stands. Which of the two files the message names is
+  decided as before, and that file is the one unmarked: a run that indexes a library
+  again next to a new file reusing its IDs can still name the library.
+- Structural alerts index the atoms of the input SMILES when it is written with explicit
+  hydrogens (part of #219). `medchem_profile` and `triage` numbered `alerts[].atoms`
+  against the parsed molecule, from which RDKit has removed those hydrogens, while the
+  field reads "indices of the matched atoms in the input SMILES": for aspirin written
+  `[H]C([H])([H])C(=O)Oc1ccccc1C(=O)O`, the `phenol_ester` alert reported atoms 0-9,
+  three of them the written hydrogens, where the matched atoms are 1 and 4-12. An input
+  without explicit hydrogens was already right and is unchanged, and the misleading
+  alert names and garbled references that #219 also reports are untouched.
+- `pubchem_substructure_search` and `pubchem substructure` ask PubChem to match the
+  stereocentres and isotope labels a query carries, instead of reporting hits that
+  ignore them as "every hit contains the query as a substructure" (#225). The
+  (S)-thalidomide query `C1CC(=O)NC(=O)[C@H]1N2C(=O)C3=CC=CC=C3C2=O` returned 50 hits,
+  the (R) enantiomer (CID 75792) and the racemate (CID 5426) among them, of which 3
+  carried the drawn centre by RDKit's check; the d5 query
+  `[2H]C([2H])([2H])C([2H])([2H])OC1=CC=CC=C1C(=O)O` returned 25 compounds with no
+  label, 2-ethoxybenzoic acid (CID 67252) first. A query with a stereocentre, or with a
+  double bond whose geometry is drawn (`C/C=C/C`, not `CC=CC`), now sends
+  `Stereo=exact`, one with an isotope label `MatchIsotopes=true`, and the note then says
+  the labels were matched as drawn. A query with neither sends the same request and
+  keeps its old note, and the local `substructure_search` over an index still ignores
+  stereo.
 
+- The RDKit exclusion 2.2.3 added never covered the fault it was for, and the repair it
+  gave does not work. RDKit 2026.9.3, published on 2026-11-30, shipped the same broken
+  macOS wheels as 2026.9.2: `MurckoDecompose` raises `RuntimeError: bad any cast`, so
+  `triage`, the `medchem_profile` tool and grouping search hits by scaffold crash on
+  Apple silicon. RDKit replaced those wheels on 2026-12-11 under the same version,
+  with build tag 1, which no version specifier can tell apart from the first build, so
+  `!=2026.9.2` never applied and upgrading pubchem-finder leaves an RDKit that is
+  already installed alone. Fetch the wheel again instead: `uvx --refresh`, or
+  `pip install --force-reinstall --no-cache-dir rdkit`. The daily smoke test of the
+  published wheel is what found it, failing every day between those two dates.
 
 ## [2.2.3] - 2026-11-11
 
