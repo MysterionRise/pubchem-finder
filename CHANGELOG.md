@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.2.4] - 2026-12-29
+
 ### Added
 
 - `examples/openai_agents.py`: an OpenAI Agents SDK agent with pubchem-finder's tools over MCP (#106).
@@ -787,7 +789,8 @@ with a local index you can build on a laptop.
 An Indigo + Elasticsearch indexer for PubChem SDF dumps. It was never released as a
 package.
 
-[Unreleased]: https://github.com/MysterionRise/pubchem-finder/compare/v2.2.3...HEAD
+[Unreleased]: https://github.com/MysterionRise/pubchem-finder/compare/v2.2.4...HEAD
+[2.2.4]: https://github.com/MysterionRise/pubchem-finder/releases/tag/v2.2.4
 [2.2.3]: https://github.com/MysterionRise/pubchem-finder/releases/tag/v2.2.3
 [2.2.2]: https://github.com/MysterionRise/pubchem-finder/releases/tag/v2.2.2
 [2.2.1]: https://github.com/MysterionRise/pubchem-finder/releases/tag/v2.2.1

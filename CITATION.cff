@@ -5,8 +5,8 @@ type: software
 authors:
   - family-names: Perikov
     given-names: Konstantin
-version: 2.2.3
-date-released: "2026-11-11"
+version: 2.2.4
+date-released: "2026-12-29"
 license: MIT
 repository-code: "https://github.com/MysterionRise/pubchem-finder"
 keywords:
