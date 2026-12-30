@@ -159,8 +159,9 @@ class SimilarityResults(BaseModel):
     )
     warning: str | None = Field(
         default=None,
-        description="Set when the results may be incomplete (files of the index "
-        "changed after it was merged); tell the user",
+        description="Set when the results may be wrong or incomplete (files of the "
+        "index changed after it was merged, or chunks were fingerprinted before "
+        "2.2.4 from the SDF's mol block); tell the user",
     )
 
 
@@ -221,6 +222,13 @@ class IndexStatus(BaseModel):
         "(a build failed, was stopped, or is running): until a build completes, "
         "searches return their earlier compounds without structures and do not "
         "find compounds added since",
+    )
+    old_fingerprint_chunks: list[str] = Field(
+        default_factory=list,
+        description="Chunks fingerprinted by 2.2.3 or earlier from the SDF's mol "
+        "block rather than the structure they store, so a compound with an imine or "
+        "amidine N-H scores below 1 against its own SMILES: see hint for the build "
+        "that fingerprints them again",
     )
     loaded: bool = Field(
         default=False, description="Whether this process has the index in use"

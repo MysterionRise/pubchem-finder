@@ -1372,7 +1372,7 @@ def index_status_cmd(home: HomeOpt = None, as_json: JsonFlag = False) -> None:
     except (PubChemFinderError, OSError, ValueError) as exc:  # e.g. a damaged manifest
         _fail(exc)
         return
-    _emit(status, as_json, lists=("unmerged_chunks",))
+    _emit(status, as_json, lists=("unmerged_chunks", "old_fingerprint_chunks"))
 
 
 def _emit_hits(result: RemoteSearchResults, as_json: bool) -> None:

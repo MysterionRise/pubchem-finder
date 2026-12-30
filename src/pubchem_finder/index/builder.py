@@ -46,6 +46,7 @@ from .. import __version__, hints
 from ..core.exceptions import IndexBuildError, PubChemFinderError
 from ..data.sdf import MAX_ID, SdfReader, SdfRecord
 from .layout import (
+    FINGERPRINT_OF_SMILES,
     FORMAT_VERSION,
     PATTERN_FP_TYPE,
     ChunkStats,
@@ -211,7 +212,7 @@ def write_chunk(
         # Optional on a reader: only SdfReader meets IDs it cannot use.
         skipped_id=getattr(reader, "skipped_id", None),
         build_id=uuid.uuid4().hex,
-        fingerprint_of="smiles",
+        fingerprint_of=FINGERPRINT_OF_SMILES,
     )
     write_json_atomic(paths.chunk_stats(name), stats)
     return stats
@@ -498,6 +499,16 @@ def build_chunks(
                 note = (
                     f"fingerprinted with RDKit {built_with[0]} / FPSim2 "
                     f"{built_with[1]}, rebuilding with RDKit {now[0]} / FPSim2 {now[1]}"
+                )
+            elif stats.fingerprint_of != FINGERPRINT_OF_SMILES:
+                # Up to 2.2.3 the fingerprints were of the SDF's mol block, so
+                # 0.8% of compounds did not match their own SMILES (#187). Giving
+                # the file is how a user asks for those chunks to be put right,
+                # and what the search and status messages tell them to run.
+                action = "rebuild"
+                note = (
+                    "its fingerprints are of the SDF's mol block, not of the "
+                    "structure it stores"
                 )
         if action == "rebuild":
             reasons[src.name] = note
@@ -1342,6 +1353,7 @@ def _merge_similarity(
         rdkit_version=rdkit.__version__,
         fpsim2_version=version("fpsim2"),
         chunk_builds={c.name: c.build_id for c in chunks},
+        chunk_fingerprints={c.name: c.fingerprint_of for c in chunks},
     )
 
 

@@ -105,6 +105,10 @@ def fpsim2_memory_bytes(n_compounds: int, fp_bits: int) -> int:
     return n_compounds * words * 8
 
 
+FINGERPRINT_OF_SMILES = "smiles"
+"""``ChunkStats.fingerprint_of`` for a chunk fingerprinted from the structure it
+stores, which is every chunk built by 2.2.4 or later."""
+
 PATTERN_FP_TYPE = "RDKitPattern"
 PATTERN_FP_BITS = 2048  # FPSim2 always builds RDKit pattern fingerprints at 2048 bits
 
@@ -160,6 +164,12 @@ class Manifest(BaseModel):
         default=None,
         description="Each merged chunk's build_id, so a chunk rebuilt under its old "
         "name is noticed (None: merged by 2.2.1 or earlier)",
+    )
+    chunk_fingerprints: dict[str, str | None] | None = Field(
+        default=None,
+        description="Each merged chunk's ChunkStats.fingerprint_of, so chunks whose "
+        "fingerprints are not of the structure they store are noticed (None: merged "
+        "by 2.2.3 or earlier, when no chunk's were)",
     )
 
     @property

@@ -9,6 +9,7 @@ import logging
 import sqlite3
 import sys
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -47,7 +48,7 @@ from .fingerprints import MACCSFingerprint, MorganFingerprint
 from .index import demo
 from .index.builder import DEFAULT_FP_PARAMS
 from .index.engine import LocalIndex, Metric
-from .index.layout import Merged
+from .index.layout import FINGERPRINT_OF_SMILES, ChunkStats, Manifest, Merged
 from .models import (
     AnnotationSection,
     BioactivitySummary,
@@ -320,6 +321,73 @@ def _unmerged_warning(
     )
 
 
+def _old_fingerprint_chunks(
+    manifest: Manifest, built: Sequence[ChunkStats]
+) -> list[str]:
+    """Merged chunks fingerprinted from the SDF's mol block, not from the structure
+    they store (#187).
+
+    Up to 2.2.3 a chunk was fingerprinted from the molecule RDKit read out of the
+    SDF, which keeps a hydrogen that defines double-bond geometry, and not from the
+    SMILES the chunk stores and shows, so 0.8% of compounds did not score 1 against
+    their own SMILES. A manifest that records nothing was merged before the fix, so
+    every chunk it holds was fingerprinted the old way.
+
+    A chunk whose stats on disk say otherwise has been fingerprinted again since and
+    only waits to be merged, which :func:`_unmerged_warning` reports with the command
+    that finishes it.
+
+    The built-in demo index is never affected: it has always been built from the
+    SMILES in the shipped set.
+    """
+    done = {s.name for s in built if s.fingerprint_of == FINGERPRINT_OF_SMILES}
+    recorded = manifest.chunk_fingerprints or {}
+    return [
+        name
+        for name in manifest.chunks
+        if recorded.get(name) != FINGERPRINT_OF_SMILES and name not in done
+    ]
+
+
+def _old_fingerprints_warning(
+    manifest: Manifest, built: Sequence[ChunkStats], home: Path
+) -> str | None:
+    """What to tell the user about :func:`_old_fingerprint_chunks`, and the build
+    that puts them right: one that is given the file of every one of them, which
+    fingerprints them again (see ``_plan`` in :mod:`~pubchem_finder.index.builder`).
+    """
+    stale = _old_fingerprint_chunks(manifest, built)
+    if not stale:
+        return None
+    files = {s.name: s.source for s in built}
+    known = [source.path for name in stale if (source := files.get(name)) is not None]
+    if len(known) == len(stale):
+        put_right = (
+            "Fingerprint them again, all of them in one build from the files they "
+            f"were built from: {hints.rebuild_from_files(known, home)}."
+        )
+    else:
+        # A chunk of PubChem's download records no file, and _stale_help says the
+        # same of the version refusal: a build does not fetch one again.
+        put_right = (
+            "Fingerprint them again from their SDF files, all of them in one build "
+            "with one `--sdf` per file. A chunk of PubChem's download records no "
+            "file: unless `--keep-sdf` kept its SDF a build does not download it "
+            "again, and the way to current fingerprints for it is a new index in "
+            "another data directory."
+        )
+    more = f" and {len(stale) - 3} more" if len(stale) > 3 else ""
+    return (
+        f"{len(stale)} of this index's {len(manifest.chunks)} chunk(s) "
+        f"({', '.join(stale[:3])}{more}) were fingerprinted by pubchem-finder 2.2.3 "
+        "or earlier, from the SDF's mol block rather than the structure they store. "
+        "A compound with an imine or amidine N-H (0.8% of PubChem's first chunk, as "
+        "measured) scores below 1 against its own SMILES there, metformin 0.68, "
+        "benzamidine 0.67 and guanidine 0.5, so it ranks too low and is not found at "
+        f"all once the threshold is above its own score. {put_right}"
+    )
+
+
 def similarity_search(
     smiles: str,
     threshold: float = 0.7,
@@ -353,6 +421,15 @@ def similarity_search(
     if found.truncated:
         more = CUT_MORE if top_k < MAX_TOP_K else CUT_MOST
         notes.append(CUT_NOTE.format(n=len(hits), more=more))
+    warnings = [_unmerged_warning(index, merged, "similarity")]
+    if scope == "index":
+        # Only a built index: a demo index that 2.2.3 built keeps no record either,
+        # and its fingerprints were never of a mol block.
+        warnings.append(
+            _old_fingerprints_warning(
+                manifest, index.paths.completed_chunks(), index.paths.home
+            )
+        )
     return SimilarityResults(
         query_smiles=smiles,
         threshold=threshold,
@@ -365,7 +442,7 @@ def similarity_search(
         hint=hint,
         hits=hits,
         scaffolds=medchem.group_by_scaffold(hits) if group_by_scaffold else None,
-        warning=_unmerged_warning(index, merged, "similarity"),
+        warning=" ".join(w for w in warnings if w) or None,
     )
 
 
@@ -440,6 +517,7 @@ def index_status(home: Path | str | None = None) -> IndexStatus:
     sub = manifest.substructure if paths.pattern_fingerprints.exists() else None
     hint_parts = [
         _unmerged_warning(index, merged, "status"),
+        _old_fingerprints_warning(manifest, built, paths.home),
         None
         if sub is not None
         else (
@@ -465,6 +543,7 @@ def index_status(home: Path | str | None = None) -> IndexStatus:
         chunks_in_index=len(manifest.chunks),
         chunks_built=len(built),
         unmerged_chunks=list(index.unmerged(merged)),
+        old_fingerprint_chunks=_old_fingerprint_chunks(manifest, built),
         loaded=index.loaded,
         mode=None
         if index.in_memory is None

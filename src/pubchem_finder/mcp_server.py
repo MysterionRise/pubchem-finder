@@ -12,7 +12,7 @@ import os
 import sys
 import weakref
 from collections.abc import Callable
-from typing import Any, Literal, TypeVar
+from typing import Annotated, Any, Literal, TypeVar
 
 import anyio
 from mcp.server.mcpserver import Image, MCPServer
@@ -23,7 +23,7 @@ from mcp.server.mcpserver.exceptions import (
 )
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS, Icon, ToolAnnotations
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -64,7 +64,10 @@ F = TypeVar("F", bound=Callable[..., Any])
 INSTRUCTIONS = """\
 Tools for small-molecule chemistry backed by PubChem and RDKit.
 Use pubchem_lookup to resolve names, CIDs, SMILES or InChIKeys to PubChem records
-(properties, identifiers, link). Use compound_properties for RDKit descriptors of any
+(properties, identifiers, link). When the user names a compound or gives a CID,
+call pubchem_lookup first and pass the smiles it returns to the other tools;
+never write a named compound's SMILES from memory.
+Use compound_properties for RDKit descriptors of any
 SMILES, standardize to normalize a structure (salts removed, charges neutralized),
 and compare for fingerprint similarity between two structures.
 similarity_search finds the most similar compounds in the local index, and
@@ -105,6 +108,30 @@ mcp = MCPServer(
 # showing it, unless the tool raises its own limit (up to 500,000). Searches with many
 # hits and long annotation sections can pass 50,000; this lets them through whole.
 LARGE_RESULTS = {"anthropic/maxResultSizeChars": 100_000}
+
+
+# Models passed a SMILES they had written from memory in 29 of 37 questions that
+# named a compound; of 38 remembered structures checked against PubChem's record, 7
+# differed (a metformin tautomer that matches nothing in the index), so the
+# wrong structure was searched (#192). The rule belongs in the schema, where the
+# model fills the argument in, as well as in the instructions.
+SMILES_SOURCE = (
+    "SMILES given by the user, returned by a tool, or derived from one of those: "
+    "call pubchem_lookup first for a compound the user named and pass the smiles it "
+    "returns. Never write a named compound's SMILES from memory."
+)
+# A fragment names a chemical class, which no lookup returns: writing one is the
+# point of the tool. The rule still holds for a whole compound the user named.
+FRAGMENT_SOURCE = (
+    "A substructure to search for. Write the fragment yourself for a chemical class "
+    "or scaffold (e.g. 'c1ccc2[nH]ccc2c1' for indoles). For a whole compound the "
+    "user named, call pubchem_lookup first and pass the smiles it returns rather "
+    "than writing one from memory."
+)
+Smiles = Annotated[str, Field(description=SMILES_SOURCE)]
+SmilesList = Annotated[list[str], Field(description=SMILES_SOURCE)]
+OptionalSmiles = Annotated[str | None, Field(description=SMILES_SOURCE)]
+Fragment = Annotated[str, Field(description=FRAGMENT_SOURCE)]
 
 
 def _tool(
@@ -231,7 +258,7 @@ async def pubchem_lookup(
 
 
 @_tool("Compute molecular properties", calls_pubchem=False)
-async def compound_properties(smiles: str) -> Properties:
+async def compound_properties(smiles: Smiles) -> Properties:
     """Calculate RDKit descriptors for a SMILES string.
 
     Returns molecular formula, molecular weight, Crippen LogP, H-bond donors/acceptors, TPSA,
@@ -243,7 +270,7 @@ async def compound_properties(smiles: str) -> Properties:
 
 
 @_tool("Standardize a structure", calls_pubchem=False)
-async def standardize(smiles: str) -> Standardized:
+async def standardize(smiles: Smiles) -> Standardized:
     """Standardize a structure: remove salts/counter-ions, neutralize charges,
     normalize functional groups, and return canonical SMILES of the parent.
 
@@ -257,7 +284,7 @@ async def standardize(smiles: str) -> Standardized:
 
 
 @_tool("Compare two structures", calls_pubchem=False)
-async def compare(smiles_a: str, smiles_b: str) -> Comparison:
+async def compare(smiles_a: Smiles, smiles_b: Smiles) -> Comparison:
     """Fingerprint similarity between two structures.
 
     Returns Tanimoto similarity on ECFP4 (Morgan radius 2, 2048 bits) and on
@@ -271,7 +298,7 @@ async def compare(smiles_a: str, smiles_b: str) -> Comparison:
 
 @_tool("Similarity search (local index)", calls_pubchem=False, large_results=True)
 async def similarity_search(
-    smiles: str,
+    smiles: Smiles,
     threshold: float = 0.7,
     top_k: int = 20,
     metric: Literal["tanimoto", "dice", "cosine"] = "tanimoto",
@@ -306,7 +333,7 @@ async def similarity_search(
 
 @_tool("Substructure search (local index)", calls_pubchem=False, large_results=True)
 async def substructure_search(
-    query: str,
+    query: Fragment,
     query_type: Literal["smiles", "smarts"] = "smiles",
     max_hits: int = 50,
 ) -> SubstructureResults:
@@ -339,7 +366,7 @@ async def index_status() -> IndexStatus:
 
 @_tool("PubChem similarity search", calls_pubchem=True)
 async def pubchem_similarity_search(
-    smiles: str, threshold: int = 90, max_records: int = 25
+    smiles: Smiles, threshold: int = 90, max_records: int = 25
 ) -> RemoteSearchResults:
     """Find similar compounds across all of PubChem (~120M), live.
 
@@ -360,7 +387,7 @@ async def pubchem_similarity_search(
 
 @_tool("PubChem substructure search", calls_pubchem=True)
 async def pubchem_substructure_search(
-    smiles: str, max_records: int = 25
+    smiles: Fragment, max_records: int = 25
 ) -> RemoteSearchResults:
     """Find compounds across all of PubChem that contain the given structure.
 
@@ -378,7 +405,7 @@ async def pubchem_substructure_search(
 
 @_tool("PubChem exact structure match", calls_pubchem=True)
 async def pubchem_exact_match(
-    smiles: str,
+    smiles: Smiles,
     identity_type: IdentityType = "same_stereo_isotope",
     max_records: int = 25,
 ) -> RemoteSearchResults:
@@ -458,11 +485,11 @@ async def pubchem_bioactivity(cid: int) -> BioactivitySummary:
 
 @_tool("Draw molecules", calls_pubchem=False)
 async def draw_molecules(
-    smiles: list[str],
+    smiles: SmilesList,
     legends: list[str] | None = None,
     highlight: Literal["none", "smarts", "diff", "similarity_map"] = "none",
     smarts: str | None = None,
-    reference_smiles: str | None = None,
+    reference_smiles: OptionalSmiles = None,
 ) -> Image:
     """Draw 1-24 molecules as a PNG grid image the user can see.
 
@@ -489,7 +516,7 @@ async def draw_molecules(
 
 
 @_tool("Medicinal chemistry profile", calls_pubchem=False)
-async def medchem_profile(smiles: str) -> MedchemProfile:
+async def medchem_profile(smiles: Smiles) -> MedchemProfile:
     """Medicinal-chemistry triage of a structure: QED drug-likeness (0-1),
     synthetic accessibility (1 easy - 10 hard), Lipinski violations, Veber rules,
     PAINS/Brenk/NIH structural alerts with matched atom indices (pass them to

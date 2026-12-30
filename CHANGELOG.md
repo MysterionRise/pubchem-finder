@@ -15,6 +15,33 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The MCP server tells models where a structure comes from, so a named compound is
+  looked up instead of recalled (#192). Models passed a SMILES written from memory in 29
+  of 37 questions that named a compound; of 38 remembered structures checked against
+  PubChem's record, 7 differed (a metformin tautomer that matches nothing in the index,
+  dihydromorphine for morphine), so the wrong structure was searched and the answer
+  looked right. The instructions now say to call `pubchem_lookup` first and pass on the
+  SMILES it returns, and every `smiles`, `smiles_a`, `smiles_b` and `reference_smiles`
+  parameter of the nine tools that take one says the same in its schema, where a model
+  fills the argument in. Measured: the lookup came first in 20 of 20 runs with the
+  sentence, 0 of 20 without. The two substructure tools, whose query is a fragment
+  naming a chemical class rather than a compound, say so instead; `substructure_search`'s
+  `query` had no description at all.
+- `index status` and local similarity results say when the index holds chunks that were
+  fingerprinted before the fix below, and `index build` fingerprints such a chunk again
+  when it is given its file (#187). The fix reaches a chunk only when it is built again,
+  which an upgrade does not do, so an index built by 2.2.3 or earlier went on scoring
+  metformin 0.68 against its own SMILES without a word, and the build skipped the chunk
+  as unchanged. The manifest now records what each merged chunk was fingerprinted from;
+  one that records nothing was merged before the fix. `index status` lists the chunks in
+  `old_fingerprint_chunks`. A chunk of PubChem's download records no file, so unless
+  `--keep-sdf` kept its SDF the message says a new index is the only way to current
+  fingerprints for it. The built-in demo set was never affected and never asks for a
+  rebuild.
+- A demo index another process has just finished is no longer deleted by a build that
+  lost the race to it (part of #112). The process that won then searched an index the
+  loser had deleted under it. Only a directory with no manifest, left by a build stopped
+  while moving its index into place, is cleared now.
 - InChIKey lookups reject an InChI or malformed key before any PubChem request, normalize letter case and an optional `InChIKey=` prefix, and retain 14-letter connectivity-block searches (part of #190).
 
 - `pubchem similarity` and `pubchem_similarity_search` rank PubChem's candidates by ECFP4 before cutting to `max_records`, instead of re-sorting the first N PubChem listed (#155). Each query now asks PubChem for up to 200 candidates, a larger request than before, even with a small `--max`. `truncated` in JSON output now means the 200-candidate cap was reached, not that `max_records` was; a consumer that treated `truncated` as "raise max" should read it as "try a higher threshold" instead, and it is false for queries that previously reported true.
