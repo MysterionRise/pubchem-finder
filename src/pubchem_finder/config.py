@@ -6,6 +6,7 @@ pubchem-finder`` on macOS, ``%LOCALAPPDATA%\\pubchem-finder`` on Windows) and ca
 be overridden with ``PUBCHEM_FINDER_HOME`` or an explicit path.
 """
 
+import math
 import os
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from .core.exceptions import PubChemFinderError
 HOME_ENV = "PUBCHEM_FINDER_HOME"
 INDEX_MODE_ENV = "PUBCHEM_FINDER_INDEX_MODE"
 CACHE_ENV = "PUBCHEM_FINDER_CACHE"
+CACHE_MAX_MB_ENV = "PUBCHEM_FINDER_CACHE_MAX_MB"
 DEMO_ENV = "PUBCHEM_FINDER_DEMO"
 
 
@@ -68,6 +70,26 @@ def _flag(name: str) -> bool:
 def cache_path(home: Path | str | None = None) -> Path:
     """Location of the PubChem response cache inside the data directory."""
     return resolve_home(home) / "cache" / "pubchem-http.sqlite"
+
+
+def cache_max_bytes() -> float:
+    """The response cache's size limit in bytes (default 256 MB), set in megabytes
+    with ``PUBCHEM_FINDER_CACHE_MAX_MB``. ``inf`` means no limit; an unreadable
+    or negative value falls back to the default."""
+    from .data.cache import DEFAULT_MAX_BYTES
+
+    raw = os.environ.get(CACHE_MAX_MB_ENV)
+    if raw is None:
+        return DEFAULT_MAX_BYTES
+    try:
+        mb = float(raw)
+    except ValueError:
+        return DEFAULT_MAX_BYTES
+    if math.isnan(mb) or mb < 0:
+        return DEFAULT_MAX_BYTES
+    if math.isinf(mb):
+        return math.inf  # "no limit"; keep as a float so nothing overflows
+    return round(mb * 1_000_000)
 
 
 def data_dir_error(exc: OSError, home: Path | str | None = None) -> PubChemFinderError:
