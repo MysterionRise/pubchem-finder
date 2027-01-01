@@ -26,4 +26,4 @@ repos:
       - id: actionlint
         # actionlint checks run: scripts with shellcheck when it's on PATH (CI's
         # runners have it); bring it along so local runs check the same.
-        additional_dependencies: [shellcheck-py==0.11.0.1]
+        additional_dependencies: [shellcheck-py==0.12.0.1]
