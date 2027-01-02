@@ -10,6 +10,7 @@ import tables as tb
 
 from pubchem_finder import hints, service
 from pubchem_finder.core.exceptions import (
+    DownloadError,
     IndexBuildError,
     IndexIncompatible,
     IndexNotBuilt,
@@ -169,6 +170,133 @@ def test_parallel_build_matches_serial(tmp_path, sample_sdfs):
     report = build_chunks(paths, sources(sample_sdfs[:2]), workers=2)
     assert sorted(s.name for s in report.built) == list(CHUNK_NAMES[:2])
     assert finalize(paths).n_compounds == N_GOOD
+
+
+def _stage_sdf(dest_dir, src, *, truncate=False):
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    raw = src.read_bytes()
+    out = dest_dir / src.name
+    out.write_bytes(raw[: len(raw) // 2] if truncate else raw)
+    return out
+
+
+def _fetched_source(paths, sdf, *, delete_after=True, truncate=False):
+    target = paths.downloads / sdf.name
+    src = SdfSource(
+        name=chunk_name(sdf),
+        fetch=lambda: _stage_sdf(paths.downloads, sdf, truncate=truncate),
+        delete_after=delete_after,
+    )
+    return src, target
+
+
+def _failing_source(name, exc, *, wait_for=None, delete_after=True):
+    import time
+
+    def fetch():
+        if wait_for is not None:
+            end = time.monotonic() + 30
+            while time.monotonic() < end and not wait_for.exists():
+                time.sleep(0.05)
+        raise exc
+
+    return SdfSource(name=name, fetch=fetch, delete_after=delete_after)
+
+
+@pytest.mark.parametrize(
+    ("delete_after", "expect_exists", "exc_cls", "reason"),
+    [
+        (True, False, DownloadError, "connection reset"),
+        (False, True, DownloadError, "timeout"),
+        (True, False, KeyboardInterrupt, None),
+    ],
+)
+def test_parallel_build_download_cleanup_on_fetch_failure_or_interrupt(
+    tmp_path, sample_sdfs, delete_after, expect_exists, exc_cls, reason
+):
+    paths = IndexPaths(tmp_path / "home")
+    src0, dl0 = _fetched_source(paths, sample_sdfs[0], delete_after=delete_after)
+    exc = exc_cls(reason) if reason is not None else exc_cls()
+    src1 = _failing_source(
+        CHUNK_NAMES[1],
+        exc,
+        wait_for=paths.chunk_stats(CHUNK_NAMES[0]),
+        delete_after=delete_after,
+    )
+    with pytest.raises(exc_cls, match=reason):
+        build_chunks(paths, [src0, src1], workers=2)
+
+    assert paths.chunk_stats(CHUNK_NAMES[0]).exists()
+    assert dl0.exists() is expect_exists
+
+
+def test_parallel_build_removes_completed_downloads_on_worker_failure(
+    tmp_path, sample_sdfs
+):
+    paths = IndexPaths(tmp_path / "home")
+    src_bad, dl_bad = _fetched_source(paths, sample_sdfs[1], truncate=True)
+    src_good, dl_good = _fetched_source(paths, sample_sdfs[0])
+
+    with pytest.raises(IndexBuildError, match=CHUNK_NAMES[1]):
+        build_chunks(paths, [src_bad, src_good], workers=2)
+
+    assert paths.chunk_stats(CHUNK_NAMES[0]).exists()
+    assert not dl_good.exists()
+    assert not paths.chunk_stats(CHUNK_NAMES[1]).exists()
+    assert dl_bad.exists()  # failed chunk keeps its download for inspection/resume
+
+
+def test_parallel_build_cleanup_oserror_preserves_original_failure(
+    tmp_path, sample_sdfs, monkeypatch
+):
+    paths = IndexPaths(tmp_path / "home")
+    src0, dl0 = _fetched_source(paths, sample_sdfs[0])
+    real_unlink = Path.unlink
+
+    def fail_unlink(self, missing_ok=False):
+        if self == dl0:
+            raise PermissionError("locked")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    src1 = _failing_source(
+        CHUNK_NAMES[1],
+        DownloadError("connection reset"),
+        wait_for=paths.chunk_stats(CHUNK_NAMES[0]),
+    )
+    with pytest.raises(DownloadError, match="connection reset"):
+        build_chunks(paths, [src0, src1], workers=2)
+
+    assert paths.chunk_stats(CHUNK_NAMES[0]).exists()
+    assert dl0.exists()
+
+
+def test_local_sdf_files_are_never_deleted_on_failure_rebuild_or_restart(
+    tmp_path, sample_sdfs
+):
+    paths = IndexPaths(tmp_path / "home")
+    local_good = _stage_sdf(paths.downloads, sample_sdfs[0])
+    local_bad = _stage_sdf(paths.downloads, sample_sdfs[1], truncate=True)
+
+    with pytest.raises(IndexBuildError):
+        build_chunks(paths, sources([local_good, local_bad]), workers=2)
+    assert paths.chunk_stats(CHUNK_NAMES[0]).exists()
+    assert local_good.exists()
+    assert local_bad.exists()
+
+    # Restarting with the completed local file skips it without deleting it.
+    report = build_chunks(paths, sources([local_good]), workers=1)
+    assert report.skipped == [CHUNK_NAMES[0]]
+    assert local_good.exists()
+
+    # Rebuilding a changed local file keeps it even if delete_after=True is set.
+    local_good.write_bytes(sample_sdfs[1].read_bytes())
+    st = local_good.stat()
+    os.utime(local_good, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    src = SdfSource(name=CHUNK_NAMES[0], local_path=local_good, delete_after=True)
+    rebuilt = build_chunks(paths, [src], workers=1)
+    assert rebuilt.rebuilt == [CHUNK_NAMES[0]]
+    assert local_good.exists()
 
 
 def test_search_finds_aspirin_first(built_home):

@@ -1745,6 +1745,133 @@ def test_index_build_downloads_with_limit(tmp_path, sample_sdfs, monkeypatch):
     assert not list((home / "downloads").glob("*.sdf.gz"))  # cleaned up
 
 
+def _fake_mirror(monkeypatch, sample_sdfs, *, fail_on=None, wait_for=None):
+    import shutil
+    import time
+
+    from pubchem_finder.core.exceptions import DownloadError
+    from pubchem_finder.data import downloads
+
+    fetched: list[str] = []
+
+    class FakeMirror:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def list_chunks(self):
+            return [p.name for p in sample_sdfs]
+
+        def download(self, name, dest_dir, progress=None):
+            if name == fail_on:
+                if wait_for is not None:
+                    end = time.monotonic() + 30
+                    while time.monotonic() < end and not wait_for.exists():
+                        time.sleep(0.05)
+                raise DownloadError("mirror dropped connection")
+            fetched.append(name)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            src = next(p for p in sample_sdfs if p.name == name)
+            return shutil.copy(src, dest_dir / name)
+
+    monkeypatch.setattr(downloads, "SdfMirror", FakeMirror)
+    return fetched
+
+
+def _run_index_build(home, *extra, workers=1):
+    args = ["index", "build", *extra, "--home", str(home), "--workers", str(workers)]
+    return runner.invoke(app, args)
+
+
+@pytest.mark.parametrize("keep_on_restart", [False, True])
+def test_index_build_restart_preserves_kept_downloads(
+    tmp_path, sample_sdfs, monkeypatch, keep_on_restart
+):
+    """A restart never deletes downloads kept by an earlier --keep-sdf run,
+    whether or not --keep-sdf is passed again, including when nothing is built."""
+    fetched = _fake_mirror(monkeypatch, sample_sdfs)
+    home = tmp_path / "home"
+    first = _run_index_build(home, "--limit", "1", "--keep-sdf")
+    assert first.exit_code == 0, first.output
+    kept = home / "downloads" / sample_sdfs[0].name
+    assert kept.exists()
+
+    flags = ["--keep-sdf"] if keep_on_restart else []
+    fetched.clear()
+    resumed = _run_index_build(home, "--limit", "2", *flags)
+    assert resumed.exit_code == 0, resumed.output
+    assert fetched == [sample_sdfs[1].name]  # completed chunk was not fetched again
+    assert kept.exists()
+    assert (home / "downloads" / sample_sdfs[1].name).exists() is keep_on_restart
+
+    # Also when all selected chunks are already complete (no new chunks to build).
+    fetched.clear()
+    noop = _run_index_build(home, "--limit", "1", *flags)
+    assert noop.exit_code == 0, noop.output
+    assert fetched == []
+    assert kept.exists()
+
+
+def test_index_build_restart_preserves_legacy_local_file_in_downloads(
+    tmp_path, sample_sdfs, monkeypatch
+):
+    """A v2.2.0 or earlier --sdf chunk has stats.source == None; a later PubChem
+    run without --keep-sdf must not delete a matching file in downloads/."""
+    home = tmp_path / "home"
+    downloads_dir = home / "downloads"
+    downloads_dir.mkdir(parents=True)
+    legacy = downloads_dir / sample_sdfs[0].name
+    legacy.write_bytes(sample_sdfs[0].read_bytes())
+    assert _sdf_build(home, legacy).exit_code == 0
+    _as_2_2_0_wrote_it(home, sample_sdfs[0].name.removesuffix(".sdf.gz"))
+
+    fetched = _fake_mirror(monkeypatch, sample_sdfs)
+    resumed = _run_index_build(home, "--limit", "2")
+    assert resumed.exit_code == 0, resumed.output
+    assert fetched == [sample_sdfs[1].name]
+    assert legacy.exists()
+    assert not (downloads_dir / sample_sdfs[1].name).exists()
+
+
+def test_index_build_parallel_fetch_failure_removes_completed_download(
+    tmp_path, sample_sdfs, monkeypatch
+):
+    home = tmp_path / "home"
+    stats = home / "chunks" / f"{sample_sdfs[0].name.removesuffix('.sdf.gz')}.json"
+    _fake_mirror(monkeypatch, sample_sdfs, fail_on=sample_sdfs[1].name, wait_for=stats)
+    result = _run_index_build(home, "--limit", "2", workers=2)
+    assert result.exit_code == 1
+    assert "mirror dropped connection" in result.output
+    assert stats.exists()
+    assert not (home / "downloads" / sample_sdfs[0].name).exists()
+
+
+def test_index_build_local_sdf_is_preserved_on_failure_and_restart(
+    tmp_path, sample_sdfs
+):
+    home = tmp_path / "home"
+    downloads_dir = home / "downloads"
+    downloads_dir.mkdir(parents=True)
+    local_good = downloads_dir / sample_sdfs[0].name
+    local_good.write_bytes(sample_sdfs[0].read_bytes())
+    raw = sample_sdfs[1].read_bytes()
+    local_bad = tmp_path / sample_sdfs[1].name
+    local_bad.write_bytes(raw[: len(raw) // 2])
+
+    failed = _run_index_build(
+        home, "--sdf", str(local_good), "--sdf", str(local_bad), workers=2
+    )
+    assert failed.exit_code == 1
+    assert local_good.exists()
+    assert local_bad.exists()
+
+    restarted = _run_index_build(home, "--sdf", str(local_good))
+    assert restarted.exit_code == 0, restarted.output
+    assert local_good.exists()
+
+
 def test_download_progress_without_a_size():
     from pubchem_finder.cli import _download_progress
 
