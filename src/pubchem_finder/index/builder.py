@@ -534,6 +534,11 @@ def build_chunks(
     if report.skipped:
         emit(f"{len(report.skipped)} chunk(s) already built, skipping")
 
+    def _delete_download(src: SdfSource, path: Path) -> None:
+        if not src.delete_after or src.local_path is not None:
+            return
+        path.unlink(missing_ok=True)
+
     def done(src: SdfSource, path: Path, stats: ChunkStats) -> None:
         report.built.append(stats)
         emit(
@@ -542,8 +547,7 @@ def build_chunks(
         )
         if stats.skipped_id is not None:
             emit(f"  {stats.name}: {_ids_rule(stats.skipped_id)}")
-        if src.delete_after:
-            path.unlink(missing_ok=True)
+        _delete_download(src, path)
 
     if workers <= 1:
         for src in todo:
@@ -560,30 +564,46 @@ def build_chunks(
         return report
 
     ctx = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-        pending: dict[Future[ChunkStats], tuple[SdfSource, Path]] = {}
+    pending: dict[Future[ChunkStats], tuple[SdfSource, Path]] = {}
 
-        def drain(limit: int) -> None:
-            while len(pending) > limit:
-                finished, _ = wait(pending, return_when=FIRST_COMPLETED)
-                for fut in finished:
-                    src, path = pending.pop(fut)
-                    try:
-                        done(src, path, fut.result())
-                    except Exception as exc:
-                        raise IndexBuildError(
-                            f"Building {src.name} failed: {exc}"
-                        ) from exc
+    def drain(limit: int) -> None:
+        while len(pending) > limit:
+            finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                src, path = pending[fut]
+                try:
+                    done(src, path, fut.result())
+                    del pending[fut]
+                except Exception as exc:
+                    raise IndexBuildError(f"Building {src.name} failed: {exc}") from exc
 
-        for src in todo:
-            path = src.path()
-            emit(f"fingerprinting {src.name}")
-            fut = pool.submit(
-                build_chunk, str(path), str(paths.home), params, src.source(), src.name
-            )
-            pending[fut] = (src, path)
-            drain(2 * workers - 1)
-        drain(0)
+    try:
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+            for src in todo:
+                path = src.path()
+                emit(f"fingerprinting {src.name}")
+                fut = pool.submit(
+                    build_chunk,
+                    str(path),
+                    str(paths.home),
+                    params,
+                    src.source(),
+                    src.name,
+                )
+                pending[fut] = (src, path)
+                drain(2 * workers - 1)
+            drain(0)
+    finally:
+        # Runs after the pool has shut down so every finished worker has closed
+        # its SDF (required on Windows); skip any chunk that did not complete.
+        for fut, (src, path) in pending.items():
+            if not fut.done() or fut.cancelled() or fut.exception() is not None:
+                continue
+            try:
+                _delete_download(src, path)
+            except OSError as exc:
+                # Preserve the error that interrupted the build.
+                logger.warning("Could not remove completed download %s: %s", path, exc)
     return report
 
 
